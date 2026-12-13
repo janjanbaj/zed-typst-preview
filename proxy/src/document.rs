@@ -387,6 +387,33 @@ pub fn typst_string(text: &str) -> String {
     escaped
 }
 
+pub fn has_latex_math(text: &str, regions: &[Region]) -> bool {
+    regions
+        .iter()
+        .filter(|r| matches!(r.kind, Kind::Math(_)))
+        .any(|r| {
+            let bytes = text[r.content.clone()].as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\\'
+                    && i + 2 < bytes.len()
+                    && bytes[i + 1].is_ascii_alphabetic()
+                    && bytes[i + 2].is_ascii_alphabetic()
+                {
+                    return true;
+                }
+                if (bytes[i] == b'_' || bytes[i] == b'^')
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1] == b'{'
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        })
+}
+
 pub fn render_markdown(
     text: &str,
     version: i64,
@@ -412,24 +439,81 @@ pub fn render_markdown(
         }
     }
     markdown.push_str(&text[pos..]);
+    let latex = has_latex_math(text, regions);
+    let mitex_import = if latex {
+        "\n#import \"@preview/mitex:0.2.5\": mi, mitex"
+    } else {
+        ""
+    };
+    let math_fn = if latex {
+        "(source, block: false) => if block { mitex(source) } else { mi(source) }"
+    } else {
+        "(source, block: false) => math.equation(block: block, eval(source, mode: \"math\"))"
+    };
     let include = check_file
         .map(|name| format!("#let _zed_math_check = include {}", typst_string(name)))
         .unwrap_or_default();
     format!(
-        r#"#import "@preview/cmarker:0.1.8"
-#set page(margin: 24pt, height: auto)
+        r#"#import "@preview/cmarker:0.1.8"{mitex_import}
+#set page(paper: "us-letter", margin: 0.75in, numbering: "1")
 {include}
 {preamble}
 #cmarker.render(
   {},
   raw-typst: false,
-  math: (source, block: false) => math.equation(block: block, eval(source, mode: "math")),
+  math: {math_fn},
   scope: (image: (source, ..args) => image(source, ..args)),
 )
 #context {{
   let pos = here().position()
-  [#metadata((version: {version}, page: pos.page, x: 0, y: pos.y.pt())) <zed-preview-bottom>]
+  [#metadata((version: {version}, page: pos.page, x: 0, y: pos.y.pt(), height: page.height.pt())) <zed-preview-bottom>]
 }}
+"#,
+        typst_string(&markdown)
+    )
+}
+
+pub fn render_markdown_pdf(text: &str, regions: &[Region]) -> String {
+    let (preamble, body) = match header(text) {
+        Some((r, body)) if r.closed => (&text[r.content], body),
+        _ => ("", 0),
+    };
+    let mut pos = body;
+    let mut markdown = String::new();
+    for r in regions
+        .iter()
+        .filter(|r| r.closed && r.kind == Kind::Math(1))
+    {
+        let source = &text[r.content.clone()];
+        let trimmed = source.trim();
+        if !trimmed.is_empty() && trimmed != source {
+            markdown.push_str(&text[pos..r.content.start]);
+            markdown.push_str(trimmed);
+            pos = r.content.end;
+        }
+    }
+    markdown.push_str(&text[pos..]);
+    let latex = has_latex_math(text, regions);
+    let mitex_import = if latex {
+        "\n#import \"@preview/mitex:0.2.5\": mi, mitex"
+    } else {
+        ""
+    };
+    let math_fn = if latex {
+        "(source, block: false) => if block { mitex(source) } else { mi(source) }"
+    } else {
+        "(source, block: false) => math.equation(block: block, eval(source, mode: \"math\"))"
+    };
+    format!(
+        r#"#import "@preview/cmarker:0.1.8"{mitex_import}
+#set page(paper: "us-letter", margin: 0.75in, numbering: "1")
+{preamble}
+#cmarker.render(
+  {},
+  raw-typst: false,
+  math: {math_fn},
+  scope: (image: (source, ..args) => image(source, ..args)),
+)
 "#,
         typst_string(&markdown)
     )

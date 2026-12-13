@@ -14,9 +14,14 @@ use crate::{
 };
 
 const OPEN: &str = "typst-preview.open";
+const OPEN_WINDOW: &str = "typst-preview.openWindow";
+const OPEN_BROWSER: &str = "typst-preview.openBrowser";
+const EXPORT_PDF: &str = "typst-preview.exportPdf";
 const TOGGLE: &str = "typst-preview.toggleFollow";
 const SYNC: &str = "typst-preview.syncCursor";
 const TICK: Duration = Duration::from_millis(200);
+const LARGE_MD_DEBOUNCE: Duration = Duration::from_millis(300);
+const LARGE_MD_BYTES: usize = 4096;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PENDING: usize = 128;
 
@@ -32,6 +37,8 @@ struct Document {
     regions: Vec<Region>,
     history: Option<history::History>,
     refresh: Option<Duration>,
+    preview_due: Option<Duration>,
+    preview_fraction: Option<f64>,
     check: Option<String>,
     projection: Option<(i64, String)>,
 }
@@ -83,6 +90,7 @@ pub struct Engine {
     client: HashMap<RpcId, Request>,
     server: HashMap<RpcId, ServerRequest>,
     docs: HashMap<String, Document>,
+    open_order: Vec<String>,
     check_owners: HashMap<String, String>,
     active: Option<String>,
     scroll: Option<Scroll>,
@@ -91,6 +99,10 @@ pub struct Engine {
     browser_ready: bool,
     follow: bool,
     preview_mode: &'static str,
+    partial_rendering: bool,
+    refresh_on_save: bool,
+    companion: bool,
+    companion_path: Option<PathBuf>,
     suppress: Duration,
     last_cursor: Option<(PathBuf, Position)>,
     last_follow: Option<(PathBuf, usize)>,
@@ -160,6 +172,7 @@ impl Engine {
             client: HashMap::new(),
             server: HashMap::new(),
             docs: HashMap::new(),
+            open_order: Vec::new(),
             check_owners: HashMap::new(),
             active: None,
             scroll: None,
@@ -168,6 +181,10 @@ impl Engine {
             browser_ready: false,
             follow: !markdown,
             preview_mode: "document",
+            partial_rendering: false,
+            refresh_on_save: false,
+            companion: true,
+            companion_path: None,
             suppress: Duration::ZERO,
             last_cursor: None,
             last_follow: None,
@@ -189,6 +206,10 @@ impl Engine {
         let mut open = self.open_browser;
         let mut follow = self.follow;
         let mut mode = self.preview_mode;
+        let mut partial = self.partial_rendering;
+        let mut on_save = self.refresh_on_save;
+        let mut companion = self.companion;
+        let mut companion_path = self.companion_path.clone();
         for setting in [
             &settings["tinymist"]["previewProxy"],
             &settings["previewProxy"],
@@ -218,10 +239,39 @@ impl Engine {
                     _ => return false,
                 };
             }
+            if let Some(v) = object.get("partialRendering") {
+                let Some(v) = v.as_bool() else {
+                    return false;
+                };
+                partial = v;
+            }
+            if let Some(v) = object.get("refresh") {
+                on_save = match v.as_str() {
+                    Some("onSave") => true,
+                    Some("onType") => false,
+                    _ => return false,
+                };
+            }
+            if let Some(v) = object.get("companion") {
+                let Some(v) = v.as_bool() else {
+                    return false;
+                };
+                companion = v;
+            }
+            if let Some(v) = object.get("companionPath") {
+                let Some(p) = v.as_str().filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                companion_path = Some(PathBuf::from(p));
+            }
         }
         self.open_browser = open;
         self.follow = follow && !self.markdown;
         self.preview_mode = mode;
+        self.partial_rendering = partial;
+        self.refresh_on_save = on_save;
+        self.companion = companion;
+        self.companion_path = companion_path;
         let inject = |setting: &mut Value| {
             if !setting.is_object() {
                 *setting = json!({});
@@ -234,9 +284,13 @@ impl Engine {
             if !setting["preview"].is_object() {
                 setting["preview"] = json!({});
             }
+            if self.refresh_on_save {
+                setting["preview"]["refresh"] = json!("onSave");
+            }
             setting["preview"]["background"] = json!({"enabled":true,"args":[
                 format!("--data-plane-host=127.0.0.1:{}",self.port),"--invert-colors=never",
-                format!("--preview-mode={}",self.preview_mode)]});
+                format!("--preview-mode={}",self.preview_mode),
+                format!("--partial-rendering={}",self.partial_rendering)]});
         };
         if let Some(nested) = settings.get_mut("tinymist").filter(|v| v.is_object()) {
             inject(nested);
@@ -275,13 +329,31 @@ impl Engine {
         true
     }
 
+    fn touch_open(&mut self, uri: &str) {
+        if let Some(pos) = self.open_order.iter().position(|u| u == uri) {
+            self.open_order.remove(pos);
+        }
+        self.open_order.push(uri.to_owned());
+    }
+
+    fn is_typst_uri(&self, uri: &str) -> bool {
+        document::file_path(uri).is_some()
+            && (self.docs.contains_key(uri) || uri.ends_with(".typ") || uri.ends_with(".typst"))
+    }
+
     fn focus(&mut self, out: &mut Vec<Action>, uri: &str, now: Duration) {
+        if self.docs.contains_key(uri) {
+            self.touch_open(uri);
+        }
         if self.active.as_deref() == Some(uri) {
             return;
         }
-        let Some(path) =
+        let path = if self.markdown {
             document::shadow_uri(uri, ".zed-preview.typ").and_then(|u| document::file_path(&u))
-        else {
+        } else {
+            document::file_path(uri)
+        };
+        let Some(path) = path else {
             return;
         };
         if self.command(
@@ -299,8 +371,19 @@ impl Engine {
     }
 
     fn browser(&self) -> Action {
+        self.open_target(self.companion)
+    }
+
+    fn open_target(&self, companion: bool) -> Action {
         Action::System(SystemEffect::OpenBrowser {
             url: Url::parse(&format!("http://127.0.0.1:{}", self.port)).unwrap(),
+            companion,
+            companion_path: self.companion_path.clone(),
+            title: if self.markdown {
+                "Markdown Typst Preview".into()
+            } else {
+                "Typst Preview".into()
+            },
         })
     }
 
@@ -331,6 +414,15 @@ impl Engine {
         };
         if method == "textDocument/didClose" {
             self.retire_completion(uri, out);
+            self.open_order.retain(|u| u != uri);
+            if let Some(closed_path) = document::file_path(uri) {
+                if self.last_cursor.as_ref().is_some_and(|(p, _)| *p == closed_path) {
+                    self.last_cursor = None;
+                }
+                if self.last_follow.as_ref().is_some_and(|(p, _)| *p == closed_path) {
+                    self.last_follow = None;
+                }
+            }
             if let Some(doc) = self.docs.remove(uri) {
                 if let Some(check) = doc.check {
                     self.check_owners.remove(&check);
@@ -351,6 +443,11 @@ impl Engine {
             if self.active.as_deref() == Some(uri) {
                 self.active = None;
                 self.scroll = None;
+                if self.markdown {
+                    if let Some(next) = self.open_order.last().cloned() {
+                        self.focus(out, &next, now);
+                    }
+                }
             }
             return;
         }
@@ -410,6 +507,8 @@ impl Engine {
             regions: Vec::new(),
             history: None,
             refresh: None,
+            preview_due: None,
+            preview_fraction: None,
             check: None,
             projection: None,
         });
@@ -420,11 +519,53 @@ impl Engine {
             doc.refresh = Some(now + Duration::from_millis(180));
         }
         if self.markdown {
+            if !opening && self.refresh_on_save {
+                doc.preview_due = None;
+                doc.preview_fraction = fraction;
+            } else if !opening && doc.text.len() >= LARGE_MD_BYTES {
+                doc.preview_due = Some(now + LARGE_MD_DEBOUNCE);
+                doc.preview_fraction = fraction;
+            } else {
+                doc.preview_due = None;
+                doc.preview_fraction = None;
+                self.flush_markdown_preview(uri, opening, fraction, revision, now, out);
+            }
+        }
+        if opening {
+            self.touch_open(uri);
+        }
+        if opening && !self.browser_ready && self.scheduled.is_none() {
+            self.scheduled = Some(now + Duration::from_millis(800));
+        }
+    }
+
+    fn flush_markdown_preview(
+        &mut self,
+        uri: &str,
+        opening: bool,
+        fraction: Option<f64>,
+        revision: u64,
+        now: Duration,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(preview) = document::shadow_uri(uri, ".zed-preview.typ") else {
+            return;
+        };
+        let Some(doc) = self.docs.get_mut(uri) else {
+            return;
+        };
+        doc.preview_due = None;
+        let version = doc.version;
+        let latex = document::has_latex_math(&doc.text, &doc.regions);
+        out.push(publish(uri, version, vec![]));
+        let (rendered, old) = if latex {
+            (
+                document::render_markdown(&doc.text, version, None, &doc.regions),
+                doc.check.take(),
+            )
+        } else {
             let Some(check) = document::shadow_uri(uri, &format!(".zed-math-{revision}.typ"))
             else {
-                return;
-            };
-            let Some(preview) = document::shadow_uri(uri, ".zed-preview.typ") else {
                 return;
             };
             let Some(name) = document::file_path(&check)
@@ -436,38 +577,36 @@ impl Engine {
                 .regions
                 .iter()
                 .filter(|r| matches!(r.kind, Kind::Math(_)));
-            out.push(publish(uri, version, vec![]));
             out.push(open_doc(
                 &check,
                 1,
                 document::projection(&doc.text, math, false),
             ));
-            let rendered = document::render_markdown(&doc.text, version, Some(&name), &doc.regions);
+            let rendered =
+                document::render_markdown(&doc.text, version, Some(&name), &doc.regions);
             let old = doc.check.replace(check.clone());
             self.check_owners.insert(check, uri.into());
-            out.push(if opening {
-                open_doc(&preview, version, rendered)
-            } else {
-                change_doc(&preview, version, rendered)
-            });
-            self.focus(out, uri, now);
-            if let Some(old) = old {
-                self.check_owners.remove(&old);
-                out.push(close_doc(&old));
-            }
-            if self.active.as_deref() == Some(uri) {
-                self.scroll = fraction.map(|fraction| Scroll {
-                    uri: uri.into(),
-                    version,
-                    token: revision,
-                    fraction,
-                    attempts: 0,
-                    due: Some(now + TICK),
-                });
-            }
+            (rendered, old)
+        };
+        out.push(if opening {
+            open_doc(&preview, version, rendered)
+        } else {
+            change_doc(&preview, version, rendered)
+        });
+        self.focus(out, uri, now);
+        if let Some(old) = old {
+            self.check_owners.remove(&old);
+            out.push(close_doc(&old));
         }
-        if opening && !self.browser_ready && self.scheduled.is_none() {
-            self.scheduled = Some(now + Duration::from_millis(800));
+        if self.active.as_deref() == Some(uri) {
+            self.scroll = fraction.map(|fraction| Scroll {
+                uri: uri.into(),
+                version,
+                token: revision,
+                fraction,
+                attempts: 0,
+                due: Some(now + TICK),
+            });
         }
     }
 
@@ -495,9 +634,7 @@ impl Engine {
             .cloned();
         region.as_ref()?;
         self.retire_completion(&uri, out);
-        if self.markdown {
-            self.focus(out, &uri, now);
-        }
+        self.focus(out, &uri, now);
         let doc = self.docs.get_mut(&uri)?;
         let index = doc
             .history
@@ -673,11 +810,30 @@ impl Engine {
                     }
                     if let Some(id) = &id {
                         let response = if method.ends_with("codeAction") {
-                            json!([action(
-                                "Markdown Typst Preview: Open in Browser",
-                                "Open in Browser",
-                                OPEN
-                            )])
+                            let uri = msg["params"]["textDocument"]["uri"]
+                                .as_str()
+                                .unwrap_or_default();
+                            json!([
+                                action(
+                                    "Markdown Typst Preview: Open in Preview Window",
+                                    "Open in Preview Window",
+                                    OPEN_WINDOW
+                                ),
+                                action(
+                                    "Markdown Typst Preview: Open in Browser",
+                                    "Open in Browser",
+                                    OPEN_BROWSER
+                                ),
+                                {
+                                    "title": "Markdown Typst Preview: Export PDF",
+                                    "kind": "quickfix",
+                                    "command": {
+                                        "title": "Export PDF",
+                                        "command": EXPORT_PDF,
+                                        "arguments": [uri]
+                                    }
+                                }
+                            ])
                         } else {
                             json!([])
                         };
@@ -686,27 +842,73 @@ impl Engine {
                     return Ok(out);
                 }
                 if method.ends_with("codeAction") {
-                    kind = KindOfRequest::CodeAction;
-                } else if let (Some(path), Some(pos)) = (
-                    msg["params"]["textDocument"]["uri"]
+                    if let Some(uri) = msg["params"]["textDocument"]["uri"]
                         .as_str()
-                        .and_then(document::file_path),
-                    Position::parse(&msg["params"]["position"]),
-                ) {
-                    self.last_cursor = Some((path.clone(), pos));
-                    if self.browser_ready
-                        && self.follow
-                        && now >= self.suppress
-                        && self.last_follow.as_ref() != Some(&(path.clone(), pos.line))
+                        .filter(|u| self.is_typst_uri(u))
                     {
-                        self.sync(&mut out, &path, pos, now);
-                        self.last_follow = Some((path, pos.line));
+                        let uri = uri.to_owned();
+                        self.focus(&mut out, &uri, now);
+                    }
+                    kind = KindOfRequest::CodeAction;
+                } else {
+                    if let Some(uri) = msg["params"]["textDocument"]["uri"]
+                        .as_str()
+                        .filter(|u| self.is_typst_uri(u))
+                    {
+                        let uri = uri.to_owned();
+                        self.focus(&mut out, &uri, now);
+                    }
+                    if let (Some(path), Some(pos)) = (
+                        msg["params"]["textDocument"]["uri"]
+                            .as_str()
+                            .and_then(document::file_path),
+                        Position::parse(&msg["params"]["position"]),
+                    ) {
+                        self.last_cursor = Some((path.clone(), pos));
+                        if self.browser_ready
+                            && self.follow
+                            && now >= self.suppress
+                            && self.last_follow.as_ref() != Some(&(path.clone(), pos.line))
+                        {
+                            self.sync(&mut out, &path, pos, now);
+                            self.last_follow = Some((path, pos.line));
+                        }
                     }
                 }
             }
             "workspace/executeCommand" => {
                 match msg["params"]["command"].as_str() {
                     Some(OPEN) => out.push(self.browser()),
+                    Some(OPEN_WINDOW) => {
+                        self.companion = true;
+                        out.push(self.open_target(true));
+                    }
+                    Some(OPEN_BROWSER) => {
+                        self.companion = false;
+                        out.push(self.open_target(false));
+                    }
+                    Some(EXPORT_PDF) if self.markdown => {
+                        let uri = msg["params"]["arguments"][0]
+                            .as_str()
+                            .or(self.active.as_deref());
+                        if let Some(uri) = uri {
+                            if let (Some(doc), Some(path)) =
+                                (self.docs.get(uri), document::file_path(uri))
+                            {
+                                if let Some(source_dir) = path.parent() {
+                                    let output_path = path.with_extension("pdf");
+                                    out.push(Action::System(SystemEffect::ExportPdf {
+                                        source_dir: source_dir.to_path_buf(),
+                                        output_path,
+                                        typst_source: document::render_markdown_pdf(
+                                            &doc.text,
+                                            &doc.regions,
+                                        ),
+                                    }));
+                                }
+                            }
+                        }
+                    }
                     Some(TOGGLE) if !self.markdown => self.follow = !self.follow,
                     Some(SYNC) if !self.markdown => {
                         if let Some((path, pos)) = self.last_cursor.clone() {
@@ -722,6 +924,26 @@ impl Engine {
                 return Ok(out);
             }
             _ if self.markdown && method.starts_with("textDocument/") => {
+                if let Some(uri) = msg["params"]["textDocument"]["uri"]
+                    .as_str()
+                    .filter(|u| self.docs.contains_key(*u))
+                {
+                    let uri = uri.to_owned();
+                    if method == "textDocument/didSave" {
+                        let pending = self
+                            .docs
+                            .get_mut(&uri)
+                            .and_then(|d| (d.preview_due.is_some() || self.refresh_on_save).then(|| d.preview_fraction.take()));
+                        if let Some(fraction) = pending {
+                            let rev = self.sequence();
+                            self.flush_markdown_preview(&uri, false, fraction, rev, now, &mut out);
+                        } else {
+                            self.focus(&mut out, &uri, now);
+                        }
+                    } else {
+                        self.focus(&mut out, &uri, now);
+                    }
+                }
                 if let Some(id) = &id {
                     out.push(result(Endpoint::Client, id, Value::Null));
                 }
@@ -730,7 +952,29 @@ impl Engine {
             _ => {}
         }
         let exiting = method == "exit" && id.is_none();
+        let typst_doc_event = (!self.markdown
+            && matches!(
+                method.as_str(),
+                "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose"
+            ))
+        .then(|| {
+            msg["params"]["textDocument"]["uri"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .flatten();
         let mut out = self.forward_client(msg, id, kind, now, out);
+        if let Some(uri) = typst_doc_event {
+            if method == "textDocument/didClose" {
+                if self.active.is_none() {
+                    if let Some(next) = self.open_order.last().cloned() {
+                        self.focus(&mut out, &next, now);
+                    }
+                }
+            } else if self.docs.contains_key(&uri) {
+                self.focus(&mut out, &uri, now);
+            }
+        }
         if exiting {
             out.push(Action::Stop { exit_code: 0 });
         }
@@ -815,12 +1059,12 @@ impl Engine {
                         provider["resolveProvider"] = json!(false);
                         *caps = json!({"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":1},
                             "codeActionProvider":true,"documentHighlightProvider":true,"completionProvider":provider,
-                            "executeCommandProvider":{"commands":[OPEN]}});
+                            "executeCommandProvider":{"commands":[OPEN, OPEN_WINDOW, OPEN_BROWSER, EXPORT_PDF]}});
                     } else {
                         if !caps["executeCommandProvider"].is_object() {
                             caps["executeCommandProvider"] = json!({});
                         }
-                        for command in [OPEN, TOGGLE, SYNC] {
+                        for command in [OPEN, OPEN_WINDOW, OPEN_BROWSER, TOGGLE, SYNC] {
                             append(&mut caps["executeCommandProvider"]["commands"], command);
                         }
                     }
@@ -831,7 +1075,16 @@ impl Engine {
                     }
                     let label = if self.follow { "Enabled" } else { "Disabled" };
                     msg["result"].as_array_mut().unwrap().extend([
-                        action("Typst Preview: Open in Browser", "Open in Browser", OPEN),
+                        action(
+                            "Typst Preview: Open in Preview Window",
+                            "Open in Preview Window",
+                            OPEN_WINDOW,
+                        ),
+                        action(
+                            "Typst Preview: Open in Browser",
+                            "Open in Browser",
+                            OPEN_BROWSER,
+                        ),
                         action(
                             &format!("Typst Preview: Toggle Cursor Follow ({label})"),
                             "Toggle Follow",
@@ -1003,12 +1256,24 @@ impl Engine {
             Some((
                 p["page"].as_u64().filter(|p| *p > 0)?,
                 p["y"].as_f64().filter(|p| p.is_finite())?,
+                p["height"]
+                    .as_f64()
+                    .filter(|h| h.is_finite() && *h > 0.0)
+                    .unwrap_or(792.0),
             ))
         });
-        if let Some((page, y)) = valid {
-            let y = 24.0 + target.fraction * (y - 24.0).max(0.0);
+        if let Some((page, y, page_height)) = valid {
+            let (page_no, target_y) = if page <= 1 {
+                (page, 24.0 + target.fraction * (y - 24.0).max(0.0))
+            } else {
+                let total = (page - 1) as f64 * page_height + y.max(0.0);
+                let abs_y = target.fraction * total;
+                let p = ((abs_y / page_height).floor() as u64 + 1).min(page);
+                let rel_y = (abs_y - (p - 1) as f64 * page_height).max(0.0);
+                (p, rel_y)
+            };
             self.scroll = None;
-            self.command(out,"tinymist.scrollPreview",json!(["default_preview",{"event":"panelScrollByPosition","position":{"page_no":page,"x":0,"y":y}}]),KindOfRequest::Control,now);
+            self.command(out,"tinymist.scrollPreview",json!(["default_preview",{"event":"panelScrollByPosition","position":{"page_no":page_no,"x":0,"y":target_y}}]),KindOfRequest::Control,now);
         } else if target.attempts < 4 {
             target.due = Some(now + TICK);
         } else {
@@ -1032,6 +1297,19 @@ impl Engine {
                 }
                 doc.refresh = None;
             }
+        }
+        let due_previews: Vec<_> = self
+            .docs
+            .iter_mut()
+            .filter(|(_, d)| d.preview_due.is_some_and(|due| due <= now))
+            .map(|(uri, d)| {
+                d.preview_due = None;
+                (uri.clone(), d.preview_fraction.take())
+            })
+            .collect();
+        for (uri, fraction) in due_previews {
+            let rev = self.sequence();
+            self.flush_markdown_preview(&uri, false, fraction, rev, now, &mut out);
         }
         let active_scroll = self.scroll.as_ref().map(|s| s.token);
         let mut timed_out_scroll = None;
@@ -1102,6 +1380,7 @@ impl Engine {
             .chain(self.client.values().map(|r| r.deadline))
             .chain(self.server.values().map(|r| r.deadline))
             .chain(self.docs.values().filter_map(|d| d.refresh))
+            .chain(self.docs.values().filter_map(|d| d.preview_due))
             .min()
     }
 }
