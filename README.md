@@ -13,8 +13,9 @@ This Zed development extension connects Zed to [Tinymist](https://github.com/Myr
 ## Installation
 
 1. Install [Zed](https://zed.dev/) and Rust via [rustup](https://rustup.rs/).
-2. Clone this repository into a permanent directory, then open **Extensions → Install Dev Extension** in Zed and select that directory.
-3. Enable the language servers in `~/.config/zed/settings.json`:
+2. Clone this repository into a permanent directory and run `./scripts/setup.sh` to compile the WASM extension, native Rust proxy, and (on macOS) the companion window.
+3. Open **Extensions → Install Dev Extension** in Zed and select that directory.
+4. Enable the language servers in `~/.config/zed/settings.json` (the setup script prints the full snippet including `nativePath`):
 
 ```json
 {
