@@ -1,115 +1,54 @@
 # Typst Preview for Zed
 
-Live previews for **Typst files and Markdown with Typst or LaTeX math**—in either
-your browser or a lightweight native macOS companion window, without saving the
-file or forking Zed.
+This Zed development extension connects Zed to [Tinymist](https://github.com/Myriad-Dreamin/tinymist) to render live previews of `.typ` files and Markdown notes with Typst or LaTeX math. The proxy feeds unsaved buffers to Tinymist, wraps Markdown in an in-memory Typst document through [cmarker](https://typst.app/universe/package/cmarker/), and routes LaTeX math through [MiTeX](https://typst.app/universe/package/mitex/) (`@preview/mitex:0.2.5`) whenever it detects LaTeX commands. You can view the result in your default browser or in a chromeless native macOS companion window without forking Zed.
 
-The extension connects Zed to [Tinymist](https://github.com/Myriad-Dreamin/tinymist).
-Markdown is rendered through [cmarker](https://typst.app/universe/package/cmarker/)
-inside an in-memory Typst document, with automatic LaTeX math rendering via
-[MiTeX](https://typst.app/universe/package/mitex/) (`@preview/mitex:0.2.5`) when
-LaTeX commands are detected. This does not modify Zed's built-in Markdown preview.
+## What it provides
 
-## Features
-
-- Live updates from unsaved `.typ` and Markdown buffers (with 300 ms debouncing on large Markdown files `>= 4 KB`).
-- **Typst and LaTeX math in Markdown**: `$...$` and `$$...$$` render natively as Typst math, or automatically through `@preview/mitex:0.2.5` when LaTeX syntax (e.g. `\frac`, `\alpha`, `\mathcal`, `_{...}`, `^{...}` such as LLM/Gemini notes) is detected.
-- Paginated US Letter Markdown preview (`paper: "us-letter"`, `margin: 0.75in`) and one-click **Export PDF** (`Cmd+.` → `Markdown Typst Preview: Export PDF`) saved next to the `.md` file for both Typst and LaTeX math.
-- **Native macOS companion window** (`WKWebView` / AppKit, zero Zed fork maintenance) compatible with tiling window managers such as AeroSpace, with instant switching between **Preview Window** and **Browser** via editor code actions (`Cmd+.`).
-- Multi-file auto-switching for both `.typ` and `.md` tabs, falling back to the most recently active open file when closing a tab.
-- Markdown headings, lists, tables, links, code blocks, and local images through cmarker.
-- Light document colors, independent of the system's dark appearance.
-- Approximate multi-page scrolling toward the latest Markdown edit, debounced by 200 ms.
-- Tinymist completions and document-local math history inside Typst and Markdown math/headers.
-- Cursor following and preview-to-source navigation for standalone Typst files.
-
-Markdown preview-to-source navigation is disabled because cmarker does not
-provide an exact source map. Opening, editing, or moving the cursor in another
-Markdown document selects it in the existing preview. Returning to an unchanged
-tab may require a cursor move because Zed does not send a dedicated tab-focus
-notification to this extension.
+- **Live unsaved previews** for `.typ` and Markdown buffers, switching automatically across open tabs and falling back to the most recently active file when you close a tab.
+- **Typst and LaTeX math in Markdown**: `$...$` and `$$...$$` compile as native Typst math, or automatically through `@preview/mitex:0.2.5` when the document contains LaTeX syntax such as `\frac`, `\alpha`, `\mathcal`, `_{...}`, or `^{...}`.
+- **Paginated Markdown layout and PDF export**: Markdown previews render on US Letter pages (`0.75in` margins, page numbers), debounce edits by `300ms` for files `>= 4 KB`, and export `<filename>.pdf` beside the `.md` file for both Typst and LaTeX math.
+- **Native macOS companion window**: a standalone Swift `WKWebView` window (`companion/macos/TypstPreviewWindow.swift`) that tiles under window managers like AeroSpace and exits automatically when the language server stops.
+- **Editor assistance**: Tinymist completions and document-local math history inside `.typ` and Markdown math/headers, **Typst math** diagnostics on Typst-math Markdown, and cursor-follow / click-to-jump navigation on standalone `.typ` files.
 
 ## Installation
 
-This repository is intended for installation as a **development extension**;
-it is not currently published to the Zed extension registry.
-
-1. Install [Zed](https://zed.dev/) and Rust through [rustup](https://rustup.rs/).
-2. Clone or extract the repository into a permanent directory.
-3. In Zed, open **Extensions**, choose **Install Dev Extension**, and select that directory.
-4. Add the following language-server settings if needed:
+1. Install [Zed](https://zed.dev/) and Rust via [rustup](https://rustup.rs/).
+2. Clone this repository into a permanent directory, then open **Extensions → Install Dev Extension** in Zed and select that directory.
+3. Enable the language servers in `~/.config/zed/settings.json`:
 
 ```json
 {
   "languages": {
-    "Typst": {
-      "language_servers": ["tinymist-preview", "!tinymist", "..."]
-    },
-    "Markdown": {
-      "language_servers": ["markdown-typst-preview", "..."]
-    }
+    "Typst": { "language_servers": ["tinymist-preview", "!tinymist", "..."] },
+    "Markdown": { "language_servers": ["markdown-typst-preview", "..."] }
   }
 }
 ```
 
-Keep any other Markdown language servers you use. This extension's Markdown
-server supplies preview controls and Typst completions in embedded regions;
-it does not format Markdown or suggest Typst names in ordinary prose.
+Keep any other Markdown language servers enabled. On first launch, the extension downloads Tinymist (`0.14.10`, Typst `0.14.2`) if none is configured or on `PATH`, and Tinymist downloads `cmarker:0.1.8` (and `mitex:0.2.5` on LaTeX Markdown). After rebuilding the extension, run **`zed: reload extensions`** and **`editor: restart language server`**.
 
-Zed provisions the Node.js runtime used by the proxy. Tinymist is downloaded
-when no configured or installed binary is found. The first Markdown compilation
-also downloads cmarker. Internet access is needed for these initial downloads.
-The verified combination is Tinymist **0.14.10**, its Typst **0.14.2** engine,
-and cmarker **0.1.8**. Binary selection includes macOS, Linux, and Windows;
-validation so far has been on macOS.
+## Usage & Code Actions
 
-See [Zed's development-extension instructions](https://zed.dev/docs/extensions/developing-extensions)
-for Rust and grammar-build prerequisites. After updating this extension, run
-**`zed: reload extensions`**, then reopen the document or restart its language server.
+Open any `.typ` or `.md` file (see [examples/math.md](examples/math.md) and [examples/styled.md](examples/styled.md)). The preview opens automatically on a dynamically allocated loopback port.
 
-## Usage
+In Markdown, single dollars render inline math (inner padding such as `$ H(t) $` is normalized for preview without shifting editor positions) and double dollars render display math. If a Markdown file uses LaTeX commands, the proxy renders its equations with MiTeX and suppresses Typst-only math diagnostics automatically.
 
-Open a Markdown or Typst file. The browser preview opens automatically.
-Try [examples/math.md](examples/math.md) for a small sample.
-For Markdown, use Typst syntax inside the math delimiters:
+Press **Cmd+.** (or **Cmd+Shift+P → `editor: toggle code actions`**) inside an active document for preview controls:
 
-```markdown
-# Math notes
+- **Open in Preview Window**: opens the macOS companion window (when built) and makes it the active target for the session.
+- **Open in Browser**: closes any open companion window, opens the live preview in your default browser, and switches the session to browser mode.
+- **Markdown Typst Preview: Export PDF**: compiles `<filename>.pdf` (US Letter) in the same directory as the `.md` file.
+- **Typst Preview: Toggle Cursor Follow / Sync Cursor to Preview**: controls editor-to-preview scroll sync on standalone `.typ` files.
 
-An inline fraction: $frac(1, 2)$.
+## Markdown Styling, Keymaps & Completions
 
-$$
-sum_(k=1)^n k = n(n+1)/2
-$$
-```
+- **Per-document styling**: Place a single triple-quoted (`"""`) Typst block at the very top of a Markdown file to run `#let`, `#set`, or `#show` rules before rendering (see [examples/styled.md](examples/styled.md)). Only a complete leading block executes; backtick fences stay ordinary code blocks.
+- **Math delimiter pairing**: Merge [config/markdown-math-keymap.json](config/markdown-math-keymap.json) and [config/typst-math-keymap.json](config/typst-math-keymap.json) into your Zed keymap (`zed: open keymap file`) to auto-pair `$`, `"`, `(`, `[`, and `{` with **Tab** exit while preserving Vim normal mode.
+- **Completions & math history**: Inside `$...$`/`$$...$$` or a leading `"""` header, the proxy serves Tinymist completions alongside document-local math history (up to 2,000 terms, 40 suggestions, refreshed after `180ms` idle, never written to disk). Typst-math errors in Markdown appear as **Typst math** diagnostics at the original source positions.
 
-Padding inside single dollars is accepted: `$ H(t) $`, `$ H(t)$`, and `$H(t) $`
-render like `$H(t)$`. This normalization affects only the generated preview;
-editor positions and code blocks are preserved. Single dollars remain inline;
-use `$$ H(t) $$` for display math.
+## macOS Companion Window
 
-Markdown delimiters determine inline versus display math. **LaTeX math in Markdown**
-(such as notes generated by Gemini or other LLMs using `\frac`, `\alpha`, `\mathcal`,
-`\operatorname`, `_{...}`, `^{...}`) is detected automatically per document and rendered
-through `@preview/mitex:0.2.5` in the same preview server and window—no manual toggle
-is required. Typst-only math diagnostics are automatically skipped for LaTeX-math
-Markdown documents so valid LaTeX does not produce false Typst syntax errors.
-
-To switch preview targets, reopen a closed preview, or export a Markdown note to PDF,
-keep the document active and use **Cmd+.** (or **Cmd+Shift+P → `editor: toggle code actions`**):
-
-- **Open in Preview Window** — opens the native macOS companion window (if built) and sets it as the active preview target.
-- **Open in Browser** — closes any open companion window, opens the live preview in your default system browser, and sets browser mode for the session.
-- **Markdown Typst Preview: Export PDF** — compiles `<filename>.pdf` (US Letter, 0.75 in margins, page numbers) right next to the `.md` file for both Typst and LaTeX math.
-
-The action title is prefixed with **Markdown Typst Preview** or **Typst Preview**.
-There is no separately registered top-level command-palette action. Preview ports
-are allocated dynamically, so a hardcoded browser task will not reliably work.
-
-## macOS Companion Preview Window (Zero-Fork)
-
-If you want a dedicated side-by-side preview window without managing browser tabs or
-maintaining a Zed fork, build the single-file Swift AppKit + `WKWebView` companion binary:
+Compile the zero-dependency Swift `AppKit`/`WKWebView` companion binary:
 
 ```sh
 swiftc -O -framework AppKit -framework WebKit \
@@ -117,291 +56,50 @@ swiftc -O -framework AppKit -framework WebKit \
   -o target/release/typst-preview-window
 ```
 
-How it works:
+Both `typst-preview-proxy` (in `target/release/`) and `proxy.mjs` (in Zed's extension work directory) discover `typst-preview-window` automatically when placed beside them, or via `previewProxy.companionPath`. Otherwise they fall back to your default browser.
 
-- **Auto-discovery**: Both `typst-preview-proxy` (in `target/release/`) and `proxy.mjs`
-  (in Zed's extension work directory) automatically find `typst-preview-window` when
-  placed beside them, or via `previewProxy.companionPath`. If absent (or on Linux/Windows,
-  or when `previewProxy.companion` is `false`), they fall back seamlessly to the system browser.
-- **Window-manager friendly**: Runs as a regular macOS GUI window so tiling window
-  managers such as **AeroSpace** can tile, move, and align it on your grid next to Zed.
-- **Automatic lifecycle**: Watches `--parent-pid` via `kqueue` (`DispatchSource`), so the
-  window closes automatically when Zed stops the language server.
-- **Shortcuts inside the preview window**: `Cmd+T` toggles Always-on-Top (`[Pinned]`),
-  `Cmd++` / `Cmd+-` / `Cmd+0` zooms, `Cmd+R` reloads, `Cmd+P` opens the native macOS
-  Print dialog, and `Cmd+W` closes the window.
-
-## Per-document styling
-
-Put one complete triple-quoted (`"""`) header at the beginning of the Markdown file
-(before its heading; blank lines are allowed). It is removed from the rendered
-Markdown and evaluated as a Typst preamble:
-
-````markdown
-"""
-#let body-font = "New Computer Modern"
-#let body-size = 14pt
-#let line-gap = 0.8em
-#let paragraph-gap = 1.2em
-
-#set text(font: body-font, size: body-size)
-#set par(leading: line-gap, spacing: paragraph-gap)
-#show heading: set text(fill: navy)
-"""
-
-# My notes
-
-An inline fraction: $frac(1, 2)$.
-````
-
-`leading` sets the gap between lines; `spacing` sets the gap between paragraphs.
-`#let` defines values, and `#set` or `#show` applies them. These are ordinary Typst
-rules, so text size also affects equations. To select a math font separately, use
-`#show math.equation: set text(font: "New Computer Modern Math")`.
-Fonts must be available to Tinymist; missing fonts can fall back to another font.
-
-The header is executable Typst code, with the same file/package access as a
-Typst document. Only a leading triple-quoted header is extracted. Backtick code fences remain
-ordinary Markdown code blocks, including the former `typst-config` fence.
-Triple-quoted text later in the file is not executed.
-An unclosed header stays ordinary Markdown until closed; invalid Typst can leave
-the last successful preview visible. See [examples/styled.md](examples/styled.md).
-
-## Pairing math delimiters
-
-Pairing and cursor placement are editor features, so this uses Zed keybindings
-rather than the language server. Open **`zed: open keymap file`** and merge the
-objects from [config/markdown-math-keymap.json](config/markdown-math-keymap.json)
-into the existing outer array. Preserve your other keybindings.
-
-Typing `$`, `"`, `(`, `[`, or `{` inserts both signs and places the cursor **inside**
-the pair. Press **Tab** to move after the closing sign. Typing `$` twice creates
-`$$...$$` with the cursor between the inner dollar signs. Bracket shortcuts also
-work immediately before a closing `$`, where native Markdown pairing may skip.
-
-The bindings apply to Markdown file extensions throughout the file, including
-prose and code blocks. They are insertion snippets, not context-aware pair tracking
-or selection-surround commands: typing another dollar or quote creates another
-pair; use Tab to exit the current one. They preserve Vim normal-mode bindings.
-Primes, inequalities, and Markdown table pipes are not assigned pairing shortcuts.
-For standalone Typst, merge [config/typst-math-keymap.json](config/typst-math-keymap.json)
-into the same keymap array. Its `(`, `[`, and `{` shortcuts work before `$` and
-inside nested calls such as `$cal(...)$`, with the cursor inside the new pair.
-They apply throughout `.typ`/`.typst` files, not only in math, and use Tab to
-exit the pair. Existing native dollar/quote pairing is unchanged.
-
-This extension also configures native Typst pairing, but a separate installed
-Typst extension can own the language configuration. Selecting the preview LSP
-does not select its language configuration. The keymap works with either provider;
-no LSP needs to be disabled.
-
-## Reusing math from the current document
-
-Both preview servers add **Math history** suggestions alongside Tinymist completions
-inside dollar math in `.typ`/`.typst` and Markdown files. Type at least two characters:
-for example, after using `$cal(H) + alpha_i + E_(n)^2$`, type `ca`, `al`, or `E_`
-in another equation and select the matching history item. It inserts the complete
-term as plain text, including its scripts and balanced groups.
-
-Matches prefer prefixes, then case-insensitive/boundary/fuzzy matches; frequent
-and later occurrences rank first within the same match quality. There are at most
-40 history results. Math history is scoped to the current open document; it is not
-shared across files or saved to disk. Edits refresh the index after 180 ms of idle
-time. The first request builds it immediately.
-
-Prose, raw/code blocks, Markdown headers, strings, and comments are excluded.
-Typst permits multiline `$…$`; Markdown follows the existing `$…$`/`$$…$$` rules.
-History stores terms up to 96 UTF-8 bytes and simple contiguous calls such as
-`cal(H)`; it is not a whole-equation/snippet recorder for arbitrary spaced formulas.
-Single ASCII letters and language keywords are omitted. The document index is
-limited to 2,000 distinct terms. No Neovim installation is required.
-
-## Suggestions in Markdown
-
-The Markdown preview server also provides Tinymist completions when the cursor
-is inside the leading triple-quoted header or `$...$` / `$$...$$` math. After
-reloading extensions, try typing `fr` inside math for `frac`, or `#set te` in the
-header for `text`. Font-name suggestions are available in `#set text(font: "...")`.
-Variables declared earlier in the header can be completed later in that header.
-
-Suggestions work before the closing math delimiter or header quotes are typed.
-Ordinary prose, inline code, backtick/tilde code fences, and indented code do not
-activate this provider. Existing Markdown servers keep their own completions.
-
-Only edits within the active embedded region are accepted. Completion commands,
-lazy resolution, and suggestions requiring edits elsewhere are omitted. This adds
-completions; signature-help popups, hover, and formatting remain disabled.
-Header variables are not automatically available inside equations: the rendering
-callback evaluates math in a separate scope, and math suggestions follow that scope.
-Single-dollar completions are limited to the current line; use `$$` for multiline
-math. Currency detection is conservative, so an unfinished expression beginning
-with a number may need its closing `$` before suggestions activate.
-
-## Math errors in Markdown
-
-Tinymist errors inside dollar math are published as **Typst math** diagnostics
-at the original Markdown positions. Use Zed's underline/diagnostic display to
-read unknown-variable and syntax errors. Reports clear on edits and close;
-delayed reports from earlier revisions are discarded. No additional server or
-disk files are required.
-
-Only embedded math is checked this way. Errors in the triple-quoted header,
-images, packages, or the generated rendering wrapper are not mapped to Markdown
-underlines. An invalid equation can leave the last successful browser preview
-visible until corrected. Native `.typ` diagnostics retain their normal behavior.
+The window runs as a chromeless regular macOS app so AeroSpace can tile and move it on your grid, and it watches `--parent-pid` via `kqueue` to close automatically when Zed stops the LSP. Shortcuts inside the window: `Cmd+T` toggles Always-on-Top, `Cmd++`/`Cmd+-`/`Cmd+0` zoom, `Cmd+R` reloads, `Cmd+P` prints, and `Cmd+W` closes.
 
 ## Configuration
 
-Configure the servers independently under `lsp.markdown-typst-preview` and
-`lsp.tinymist-preview`. To stop automatic browser opening for Markdown:
+Configure `lsp.tinymist-preview.settings` and `lsp.markdown-typst-preview.settings` independently (keep `settings` and `initialization_options` identical if you supply both):
 
-```json
-{
-  "lsp": {
-    "markdown-typst-preview": {
-      "settings": {
-        "previewProxy": { "openBrowser": false }
-      }
-    }
-  }
-}
-```
+| Option (`previewProxy.*`) | Default | Effect |
+| :--- | :--- | :--- |
+| `openBrowser` | `true` | Auto-open the preview on first document open. |
+| `companion` | `true` (macOS) | Prefer `typst-preview-window` over the system browser when available. |
+| `companionPath` | auto | Explicit absolute path to `typst-preview-window`. |
+| `nativePath` | unset (Node) | Explicit absolute path to the native Rust `typst-preview-proxy` binary. |
+| `mode` | `"document"` | Tinymist preview mode: `"document"` or `"slide"`. |
+| `followCursor` | `true` (`.typ`) | Sync preview scroll with cursor movement in standalone `.typ` files. |
+| `refresh` | `"onType"` | Set `"onSave"` to recompile large Markdown notes only on save. |
+| `partialRendering` | `false` | Forward Tinymist's experimental `--partial-rendering` flag. |
 
-`previewProxy.followCursor` controls cursor following for standalone Typst;
-it is ignored for Markdown. `previewProxy.mode` accepts `document` or `slide`.
-`previewProxy.companion` (boolean, default `true` on macOS) controls whether the
-native companion window is preferred over the system browser, and
-`previewProxy.companionPath` overrides its executable path.
-`previewProxy.refresh` accepts `onType` (default) or `onSave` (useful for very
-large LaTeX Markdown notes). `previewProxy.partialRendering` (boolean, default
-`false`) forwards Tinymist's experimental `--partial-rendering` flag.
-Use the same values in `settings` and `initialization_options` if supplying both.
-A custom Tinymist executable can be selected through the server's `binary.path`.
+Set `binary.path` on either server to select a custom Tinymist executable.
 
-## Test the native Rust proxy
+## Native Rust Proxy & Development
 
-From the repository root, with `rust-proxy` checked out:
+To build the WASM extension and optional native Rust proxy:
 
 ```sh
 rustup target add wasm32-wasip1
 cargo build -p typst-preview-proxy --release --locked
 cargo build -p zed-typst-preview --release --target wasm32-wasip1 --locked
 cp target/wasm32-wasip1/release/zed_typst_preview.wasm extension.wasm
-printf '%s\n' "$PWD/target/release/typst-preview-proxy"
 ```
 
-In your Zed **user settings**, merge the following under the existing `lsp`
-object. Replace both paths with the printed absolute path. On Windows use
-the `.exe` suffix and escape backslashes in JSON. Keep the language server
-selection from [Installation](#installation).
-
-```json
-{
-  "lsp": {
-    "markdown-typst-preview": {
-      "settings": {
-        "previewProxy": {
-          "nativePath": "/absolute/path/to/target/release/typst-preview-proxy"
-        }
-      }
-    },
-    "tinymist-preview": {
-      "settings": {
-        "previewProxy": {
-          "nativePath": "/absolute/path/to/target/release/typst-preview-proxy"
-        }
-      }
-    }
-  }
-}
-```
-
-Use **Install Dev Extension** if this checkout is new to Zed. Run **`zed: reload
-extensions`**, then **`editor: restart language server`** for each open language
-or fully quit and relaunch Zed. On macOS run the following after opening a
-Markdown or Typst file to confirm which process started.
-
-```sh
-pgrep -fl typst-preview-proxy
-```
-
-1. Open `examples/math.md` and `examples/styled.md`. Check that the light
-   preview follows typing and switches to the other document in the same
-   browser tab. Move the cursor once when returning to an unchanged tab.
-2. Edit a heading or equation without saving. Check the preview refresh and
-   approximate scroll to the edit. Close the browser tab and use **Cmd+. →
-   Markdown Typst Preview: Open in Browser** to reopen it.
-3. Inside `$fr$`, put the cursor before the final dollar and invoke completion.
-   Accept `frac`. Try a partial name inside the header as well. Add
-   `$alpha_i$` elsewhere in the same file, then request completion inside
-   `$al$` to check math history.
-4. Add `$ nosuchsymbol $`. Expect a **Typst math** diagnostic on the name.
-   Replace it with `alpha` and check that the diagnostic clears.
-5. Open a standalone Typst file. Test cursor following and click the preview
-   to jump back to the source. Quit Zed and check that the associated
-   native proxy and Tinymist processes exit.
-
-To switch back, remove the two `nativePath` entries and restart the language
-servers. The extension uses Node when no native path is configured.
-
-Run the terminal checks with:
+Point `previewProxy.nativePath` at `$PWD/target/release/typst-preview-proxy` in Zed's `settings.json` to use the Rust proxy instead of Node. Run tests with:
 
 ```sh
 cargo test -p typst-preview-proxy --locked
-PROXY_TEST_BINARY="$PWD/target/release/typst-preview-proxy" \
-  TINYMIST_TEST_BINARY="/absolute/path/to/tinymist" \
-  node --test tests/*.test.mjs
-```
-
-Use Tinymist 0.14.10 for the integration checks. The shared subprocess tests
-use Unix executables with shebangs. macOS is the tested platform for this
-native setup.
-
-## Limitations
-
-- Edit-follow scrolling estimates position from source length and rendered
-  height. Large images, tables, and uneven layouts reduce its accuracy.
-- Invalid math can leave the last successful preview visible. Embedded math
-  errors have Markdown underlines; other generated-rendering errors remain unmapped.
-- Obsidian-specific syntax is not implemented. Remote images are not downloaded
-  automatically, and cmarker raw-Typst comment injection is disabled.
-- Different worktrees or language-server sessions can create separate previews.
-- The extension starts local preview servers. Markdown source is passed to local
-  Tinymist; the extension has no document-upload feature. Tinymist can download
-  packages and use local fonts and files as part of compilation.
-
-## Development
-
-The existing manual build uses the `wasm32-wasip1` target:
-
-```sh
-rustup target add wasm32-wasip1
-cargo build --release --target wasm32-wasip1 --locked
-cp target/wasm32-wasip1/release/zed_typst_preview.wasm extension.wasm
 node --test tests/*.test.mjs
+PROXY_TEST_BINARY="$PWD/target/release/typst-preview-proxy" node --test tests/*.test.mjs
 ```
 
-Zed's own development-extension builder may use a different WASI target depending
-on its version. The `extension.wasm` file embeds `proxy.mjs` and `math-history.mjs`;
-rebuild it after changing either file. Both scripts are provisioned together on
-server startup. Tests require Node.js with its built-in test runner and
-permission to bind a loopback port. They use a fake Tinymist and do not open a browser.
-Set `TINYMIST_TEST_BINARY` to a pinned real Tinymist executable to also run the
-padded-math rendering and source-diagnostic checks; these are explicitly skipped
-when the variable is absent.
+Set `TINYMIST_TEST_BINARY` to a Tinymist `0.14.10` binary to include the real-Tinymist integration tests.
 
-[Architecture and maintenance notes](HANDOFF.md) explain the implementation.
-[Work log](docs/WORK_LOG.md) records changes and validation.
-[Native Rust proxy handoff](docs/rust-proxy/README.md) contains the proposed
-migration design, implementation status, test evidence, and adversarial review.
+## Limitations & Docs
 
-## Sharing and attribution
-
-Commit the source files and `Cargo.lock`. `.gitignore` excludes build outputs,
-downloaded grammars, reference checkouts, local state, and environment files.
-Compiled artifacts can contain local build paths; do not upload them unchecked.
-
-The extension manifest intentionally omits author identity and repository URL.
-Add public metadata and choose a project license before submitting to Zed's
-extension registry. No project-wide license has been selected here.
-Third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Markdown preview-to-source click navigation is disabled because `cmarker` has no exact source map, and edit-follow scrolling is approximate on documents with large images or tables.
+- Only embedded Typst math errors map to Markdown diagnostics; header, package, and LaTeX errors remain unmapped and keep the last valid preview visible.
+- See [HANDOFF.md](HANDOFF.md), [docs/WORK_LOG.md](docs/WORK_LOG.md), [docs/rust-proxy/README.md](docs/rust-proxy/README.md), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for architecture details and attribution.

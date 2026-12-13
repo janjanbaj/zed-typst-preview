@@ -88,9 +88,14 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             )
         }
 
-        let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         let win = NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
         win.title = windowTitle
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        for button: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            win.standardWindowButton(button)?.isHidden = true
+        }
         win.delegate = self
         win.isReleasedWhenClosed = false
 
