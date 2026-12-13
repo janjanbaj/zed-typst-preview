@@ -239,3 +239,63 @@ fn standalone_typst_follows_editor_and_tinymist_source_clicks() {
     assert_eq!(suppressed.len(), 1);
     assert_eq!(suppressed[0]["method"], "textDocument/documentHighlight");
 }
+
+#[test]
+fn standalone_typst_switches_preview_across_open_files_and_cleans_up_on_close() {
+    let mut engine = Engine::new(EngineOptions {
+        mode: Mode::Typst,
+        preview_port: 9000,
+    });
+    let uri_a = "file:///tmp/a.typ";
+    let uri_b = "file:///tmp/b.typ";
+    let focus_args = |msgs: &[Value]| -> Vec<String> {
+        msgs.iter()
+            .filter(|m| m["params"]["command"] == "tinymist.focusMain")
+            .filter_map(|m| m["params"]["arguments"][0].as_str().map(str::to_owned))
+            .collect()
+    };
+
+    let open_a = send(
+        &mut engine,
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri_a,"languageId":"typst","version":1,"text":"= A"}}}),
+        Endpoint::Tinymist,
+    );
+    assert_eq!(focus_args(&open_a), vec!["/tmp/a.typ"]);
+
+    let open_b = send(
+        &mut engine,
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri_b,"languageId":"typst","version":1,"text":"= B"}}}),
+        Endpoint::Tinymist,
+    );
+    assert_eq!(focus_args(&open_b), vec!["/tmp/b.typ"]);
+
+    let switch_to_a = send(
+        &mut engine,
+        json!({"id":10,"method":"textDocument/documentHighlight","params":{"textDocument":{"uri":uri_a},"position":{"line":0,"character":1}}}),
+        Endpoint::Tinymist,
+    );
+    assert_eq!(focus_args(&switch_to_a), vec!["/tmp/a.typ"]);
+
+    let close_a = send(
+        &mut engine,
+        json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":uri_a}}}),
+        Endpoint::Tinymist,
+    );
+    assert_eq!(close_a[0]["method"], "textDocument/didClose");
+    assert_eq!(focus_args(&close_a), vec!["/tmp/b.typ"]);
+
+    // Stale cursor for closed a.typ must not trigger scrollPreview on syncCursor.
+    let sync = send(
+        &mut engine,
+        json!({"id":11,"method":"workspace/executeCommand","params":{"command":"typst-preview.syncCursor"}}),
+        Endpoint::Tinymist,
+    );
+    assert!(sync.is_empty());
+
+    let close_b = send(
+        &mut engine,
+        json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":uri_b}}}),
+        Endpoint::Tinymist,
+    );
+    assert!(focus_args(&close_b).is_empty());
+}

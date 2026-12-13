@@ -2,6 +2,7 @@
 import cp from 'node:child_process';
 import net from 'node:net';
 import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MathHistory, mergeMathCompletions } from './math-history.mjs';
 
@@ -55,23 +56,80 @@ function normalizeMarkdownMathPadding(text) {
   return parts.length ? parts.join('') + text.slice(cursor) : text;
 }
 
-function markdownTypst(text, version = 0, checkFile = null) {
+function hasLatexMath(text) {
+  for (const region of typstCompletionRegions(text)) {
+    if (region.kind !== 'math') continue;
+    const source = text.slice(region.start, region.end);
+    if (/\\[A-Za-z]{2,}|[_^]\{/.test(source)) return true;
+  }
+  return false;
+}
+
+function markdownTypst(text, version = 0, checkFile = null, latex = hasLatexMath(text)) {
   const { preamble, markdown } = markdownHeader(normalizeMarkdownMathPadding(text));
-  return `#import "@preview/cmarker:0.1.8"
-#set page(margin: 24pt, height: auto)
+  const mitexImport = latex ? '\n#import "@preview/mitex:0.2.5": mi, mitex' : '';
+  const mathFn = latex
+    ? '(source, block: false) => if block { mitex(source) } else { mi(source) }'
+    : '(source, block: false) => math.equation(block: block, eval(source, mode: "math"))';
+  return `#import "@preview/cmarker:0.1.8"${mitexImport}
+#set page(paper: "us-letter", margin: 0.75in, numbering: "1")
 ${checkFile ? '#let _zed_math_check = include ' + typstString(checkFile) : ''}
 ${preamble}
 #cmarker.render(
   ${typstString(markdown)},
   raw-typst: false,
-  math: (source, block: false) => math.equation(block: block, eval(source, mode: "math")),
+  math: ${mathFn},
   scope: (image: (source, ..args) => image(source, ..args)),
 )
 #context {
   let pos = here().position()
-  [#metadata((version: ${version}, page: pos.page, x: 0, y: pos.y.pt())) <zed-preview-bottom>]
+  [#metadata((version: ${version}, page: pos.page, x: 0, y: pos.y.pt(), height: page.height.pt())) <zed-preview-bottom>]
 }
 `;
+}
+
+function markdownTypstPdf(text) {
+  const latex = hasLatexMath(text);
+  const { preamble, markdown } = markdownHeader(normalizeMarkdownMathPadding(text));
+  const mitexImport = latex ? '\n#import "@preview/mitex:0.2.5": mi, mitex' : '';
+  const mathFn = latex
+    ? '(source, block: false) => if block { mitex(source) } else { mi(source) }'
+    : '(source, block: false) => math.equation(block: block, eval(source, mode: "math"))';
+  return `#import "@preview/cmarker:0.1.8"${mitexImport}
+#set page(paper: "us-letter", margin: 0.75in, numbering: "1")
+${preamble}
+#cmarker.render(
+  ${typstString(markdown)},
+  raw-typst: false,
+  math: ${mathFn},
+  scope: (image: (source, ..args) => image(source, ..args)),
+)
+`;
+}
+
+let exportSeq = 0;
+function exportMarkdownPdf(uri) {
+  const targetUri = uri || (activeMarkdownPreviewUri ? [...markdownDocuments.keys()].find(u => shadowUri(u) === activeMarkdownPreviewUri) : null);
+  if (!targetUri) return;
+  const text = markdownDocuments.get(targetUri);
+  if (text === undefined) return;
+  const mdPath = fileURLToPath(targetUri);
+  const dir = path.dirname(mdPath);
+  const stem = path.basename(mdPath, path.extname(mdPath));
+  const pdfPath = path.join(dir, `${stem}.pdf`);
+  const tmpTyp = path.join(dir, `.zed-export-${process.pid}-${++exportSeq}.typ`);
+  try {
+    fs.writeFileSync(tmpTyp, markdownTypstPdf(text), 'utf8');
+    const proc = cp.spawn(tinymistBin, ['compile', '--root', dir, tmpTyp, pdfPath], {
+      stdio: ['ignore', 'ignore', 'inherit']
+    });
+    const cleanup = () => { try { fs.unlinkSync(tmpTyp); } catch { /* ignore */ } };
+    proc.on('exit', cleanup);
+    proc.on('error', (err) => { cleanup(); console.error('[proxy] PDF export error:', err); });
+  } catch (err) {
+    try { fs.unlinkSync(tmpTyp); } catch { /* ignore */ }
+    console.error('[proxy] PDF export error:', err);
+  }
 }
 
 function editFraction(before, after) {
@@ -351,16 +409,27 @@ let browserOpened = false;
 let openBrowserOnStart = true;
 let followCursor = !markdownMode;
 let previewMode = 'document';
-let lastLine = -1;
+let partialRendering = false;
+let refreshOnSave = false;
+let useCompanion = true;
+let companionPath = null;
+let companionProc = null;
+const LARGE_MD_BYTES = 4096;
+const LARGE_MD_DEBOUNCE_MS = 300;
+const pendingMarkdownUpdates = new Map();
+let lastFollow = null;
 let lastPos = null;
 let suppressUntil = 0;
 let synthSeq = 0;
 let activeMarkdownPreviewUri = null;
+let activeTypstPreviewUri = null;
+const openTypstUris = new Set();
 let pendingMarkdownScroll = null;
 let markdownScrollTimer = null;
 const markdownScrollQueries = new Map();
 const codeActionReqs = new Set();
 const configReqs = new Set();
+let shuttingDown = false;
 
 function injectPreviewConfig(obj) {
   if (!obj || typeof obj !== 'object') return;
@@ -368,6 +437,13 @@ function injectPreviewConfig(obj) {
     if (obj.previewProxy.openBrowser !== undefined) openBrowserOnStart = obj.previewProxy.openBrowser;
     if (obj.previewProxy.followCursor !== undefined) followCursor = obj.previewProxy.followCursor;
     if (obj.previewProxy.mode) previewMode = obj.previewProxy.mode;
+    if (obj.previewProxy.partialRendering !== undefined) partialRendering = !!obj.previewProxy.partialRendering;
+    if (obj.previewProxy.refresh === 'onSave') refreshOnSave = true;
+    else if (obj.previewProxy.refresh === 'onType') refreshOnSave = false;
+    if (obj.previewProxy.companion !== undefined) useCompanion = !!obj.previewProxy.companion;
+    if (typeof obj.previewProxy.companionPath === 'string' && obj.previewProxy.companionPath) {
+      companionPath = obj.previewProxy.companionPath;
+    }
     delete obj.previewProxy;
   }
   if (markdownMode) {
@@ -377,12 +453,16 @@ function injectPreviewConfig(obj) {
   }
   obj.customizedShowDocument = true;
   obj.preview = obj.preview || {};
+  if (refreshOnSave) {
+    obj.preview.refresh = 'onSave';
+  }
   obj.preview.background = {
     enabled: true,
     args: [
       `--data-plane-host=127.0.0.1:${previewPort}`,
       '--invert-colors=never',
-      `--preview-mode=${previewMode}`
+      `--preview-mode=${previewMode}`,
+      `--partial-rendering=${partialRendering}`
     ]
   };
 }
@@ -398,7 +478,48 @@ function findZedCli() {
   return 'zed';
 }
 
-function openBrowser(url) {
+function findCompanionBin() {
+  if (process.platform !== 'darwin' || !useCompanion) return null;
+  const selfDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    companionPath,
+    path.join(selfDir, 'typst-preview-window'),
+    path.join(selfDir, 'target', 'release', 'typst-preview-window')
+  ].filter(Boolean);
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+
+function openBrowser(url, forceCompanion = null) {
+  const wantCompanion = forceCompanion === null ? useCompanion : forceCompanion;
+  if (!wantCompanion) {
+    if (companionProc && companionProc.exitCode === null && !companionProc.killed) {
+      try { companionProc.kill('SIGTERM'); } catch { /* ignore */ }
+      companionProc = null;
+    }
+    const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd /c start' : 'xdg-open';
+    cp.exec(`${cmd} "${url}"`, () => {});
+    return;
+  }
+  const companionBin = findCompanionBin();
+  if (companionBin) {
+    if (companionProc && companionProc.exitCode === null && !companionProc.killed) return;
+    try {
+      const title = markdownMode ? 'Markdown Typst Preview' : 'Typst Preview';
+      companionProc = cp.spawn(
+        companionBin,
+        ['--url', url, '--parent-pid', String(process.pid), '--title', title],
+        { detached: false, stdio: 'ignore' }
+      );
+      companionProc.on('exit', () => { companionProc = null; });
+      companionProc.on('error', () => { companionProc = null; });
+      return;
+    } catch { /* fall back to system browser */ }
+  }
   const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd /c start' : 'xdg-open';
   cp.exec(`${cmd} "${url}"`, () => {});
 }
@@ -480,6 +601,34 @@ function syncScroll(filepath, line, col) {
   });
 }
 
+function isTypstUri(uri) {
+  return typeof uri === 'string' && uri.startsWith('file://') && (openTypstUris.has(uri) || /\.(typ|typst)$/.test(uri));
+}
+
+function focusTypstPreview(uri) {
+  if (!uri || !uri.startsWith('file://')) return;
+  if (openTypstUris.has(uri)) {
+    openTypstUris.delete(uri);
+    openTypstUris.add(uri);
+  }
+  if (uri === activeTypstPreviewUri) return;
+  activeTypstPreviewUri = uri;
+  sendMsg(child.stdin, {
+    jsonrpc: '2.0', id: `tpp-${++synthSeq}`,
+    method: 'workspace/executeCommand',
+    params: { command: 'tinymist.focusMain', arguments: [fileURLToPath(uri)] }
+  });
+}
+
+function retireCompletionRequests(uri) {
+  for (const [id, ctx] of completionRequests) {
+    if (ctx.uri !== uri) continue;
+    completionRequests.delete(id);
+    sendMsg(child.stdin, { jsonrpc: '2.0', method: '$/cancelRequest', params: { id } });
+    sendMsg(process.stdout, { jsonrpc: '2.0', id, result: null });
+  }
+}
+
 function focusMarkdownPreview(uri) {
   if (uri === activeMarkdownPreviewUri) return;
   if (pendingMarkdownScroll?.uri !== uri) {
@@ -523,11 +672,22 @@ function handleMarkdownScrollResult(msg, target) {
     return;
   }
   pendingMarkdownScroll = null;
+  let pageNo = position.page;
+  let targetY;
+  if (position.page <= 1) {
+    targetY = 24 + target.fraction * Math.max(0, position.y - 24);
+  } else {
+    const pageHeight = Number.isFinite(position.height) && position.height > 0 ? position.height : 792;
+    const total = (position.page - 1) * pageHeight + Math.max(0, position.y);
+    const absY = target.fraction * total;
+    pageNo = Math.min(position.page, Math.floor(absY / pageHeight) + 1);
+    targetY = Math.max(0, absY - (pageNo - 1) * pageHeight);
+  }
   sendMsg(child.stdin, {
     jsonrpc: '2.0', id: `tpp-${++synthSeq}`, method: 'workspace/executeCommand',
     params: { command: 'tinymist.scrollPreview', arguments: ['default_preview', {
       event: 'panelScrollByPosition',
-      position: { page_no: position.page, x: 0, y: 24 + target.fraction * Math.max(0, position.y - 24) }
+      position: { page_no: pageNo, x: 0, y: targetY }
     }] }
   });
 }
@@ -560,6 +720,43 @@ function completeMarkdown(msg) {
   sendMsg(child.stdin, { ...msg, params: { ...msg.params, textDocument: { uri: projectedUri } } });
 }
 
+function flushMarkdownUpdate(uri) {
+  const pending = pendingMarkdownUpdates.get(uri);
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  pendingMarkdownUpdates.delete(uri);
+  const text = markdownDocuments.get(uri);
+  const version = markdownVersions.get(uri);
+  if (text === undefined || version === undefined) return;
+  const latex = hasLatexMath(text);
+  let checkFile = null;
+  if (latex) {
+    const previous = markdownChecks.get(uri);
+    if (previous) { markdownChecks.delete(uri); checkOwners.delete(previous.uri); staleChecks.push(previous.uri); }
+    sendMsg(process.stdout, { jsonrpc: '2.0', method: 'textDocument/publishDiagnostics', params: { uri, version, diagnostics: [] } });
+  } else {
+    checkFile = prepareMathCheck(uri, text, version);
+  }
+  const shadow = shadowUri(uri);
+  sendMsg(child.stdin, {
+    jsonrpc: '2.0',
+    method: 'textDocument/didChange',
+    params: {
+      textDocument: { uri: shadow, version },
+      contentChanges: [{ text: markdownTypst(text, version, checkFile, latex) }]
+    }
+  });
+  focusMarkdownPreview(shadow);
+  for (const stale of staleChecks.splice(0)) {
+    sendMsg(child.stdin, { jsonrpc: '2.0', method: 'textDocument/didClose', params: { textDocument: { uri: stale } } });
+  }
+  if (pending.fraction !== null) {
+    clearTimeout(markdownScrollTimer);
+    pendingMarkdownScroll = { uri: shadow, version, fraction: pending.fraction, attempts: 0 };
+    markdownScrollTimer = setTimeout(queryMarkdownScroll, 200);
+  }
+}
+
 // Zed owns Markdown; Tinymist sees
 // a sibling virtual .typ file, preserving relative asset paths without disk writes.
 function handleMarkdownMessage(msg) {
@@ -574,9 +771,13 @@ function handleMarkdownMessage(msg) {
     if (!doc?.uri?.startsWith('file://')) return true;
     markdownDocuments.set(doc.uri, doc.text);
     markdownVersions.set(doc.uri, doc.version);
+    const latex = hasLatexMath(doc.text);
+    const checkFile = latex
+      ? (sendMsg(process.stdout, { jsonrpc: '2.0', method: 'textDocument/publishDiagnostics', params: { uri: doc.uri, version: doc.version, diagnostics: [] } }), null)
+      : prepareMathCheck(doc.uri, doc.text, doc.version);
     msg.params.textDocument = {
       uri: shadowUri(doc.uri), languageId: 'typst', version: doc.version,
-      text: markdownTypst(doc.text, doc.version, prepareMathCheck(doc.uri, doc.text, doc.version))
+      text: markdownTypst(doc.text, doc.version, checkFile, latex)
     };
     return false;
   }
@@ -588,17 +789,44 @@ function handleMarkdownMessage(msg) {
     markdownDocuments.set(doc.uri, text);
     markdownVersions.set(doc.uri, doc.version);
     const fraction = editFraction(before, text);
+    if (refreshOnSave) {
+      const prev = pendingMarkdownUpdates.get(doc.uri);
+      if (prev) clearTimeout(prev.timer);
+      pendingMarkdownUpdates.set(doc.uri, { timer: null, fraction });
+      return true;
+    }
+    if (text.length >= LARGE_MD_BYTES) {
+      const prev = pendingMarkdownUpdates.get(doc.uri);
+      if (prev) clearTimeout(prev.timer);
+      const timer = setTimeout(() => flushMarkdownUpdate(doc.uri), LARGE_MD_DEBOUNCE_MS);
+      timer.unref();
+      pendingMarkdownUpdates.set(doc.uri, { timer, fraction });
+      return true;
+    }
+    const prev = pendingMarkdownUpdates.get(doc.uri);
+    if (prev) { clearTimeout(prev.timer); pendingMarkdownUpdates.delete(doc.uri); }
     if (fraction !== null) {
       clearTimeout(markdownScrollTimer);
       pendingMarkdownScroll = { uri: shadowUri(doc.uri), version: doc.version, fraction, attempts: 0 };
     }
+    const latex = hasLatexMath(text);
+    let checkFile = null;
+    if (latex) {
+      const previous = markdownChecks.get(doc.uri);
+      if (previous) { markdownChecks.delete(doc.uri); checkOwners.delete(previous.uri); staleChecks.push(previous.uri); }
+      sendMsg(process.stdout, { jsonrpc: '2.0', method: 'textDocument/publishDiagnostics', params: { uri: doc.uri, version: doc.version, diagnostics: [] } });
+    } else {
+      checkFile = prepareMathCheck(doc.uri, text, doc.version);
+    }
     msg.params = {
       textDocument: { uri: shadowUri(doc.uri), version: doc.version },
-      contentChanges: [{ text: markdownTypst(text, doc.version, prepareMathCheck(doc.uri, text, doc.version)) }]
+      contentChanges: [{ text: markdownTypst(text, doc.version, checkFile, latex) }]
     };
     return false;
   }
   if (method === 'textDocument/didClose') {
+    const prev = pendingMarkdownUpdates.get(doc?.uri);
+    if (prev) { clearTimeout(prev.timer); pendingMarkdownUpdates.delete(doc.uri); }
     if (!markdownDocuments.delete(doc?.uri)) return true;
     markdownVersions.delete(doc.uri);
     const check = markdownChecks.get(doc.uri);
@@ -620,16 +848,32 @@ function handleMarkdownMessage(msg) {
     msg.params.textDocument = { uri };
     return false;
   }
-  if (markdownDocuments.has(doc?.uri) &&
-      ['textDocument/documentHighlight', 'textDocument/codeAction'].includes(method)) {
-    // Use document activity only to choose the preview; return no generated ranges.
-    focusMarkdownPreview(shadowUri(doc.uri));
+  if (markdownDocuments.has(doc?.uri)) {
+    // Touch MRU order and use any document activity to choose the active preview.
+    const text = markdownDocuments.get(doc.uri);
+    markdownDocuments.delete(doc.uri);
+    markdownDocuments.set(doc.uri, text);
+    if (method === 'textDocument/didSave' && pendingMarkdownUpdates.has(doc.uri)) {
+      flushMarkdownUpdate(doc.uri);
+    } else {
+      focusMarkdownPreview(shadowUri(doc.uri));
+    }
   }
   if (msg.id !== undefined) {
-    const result = method === 'textDocument/codeAction' ? [{
-      title: 'Markdown Typst Preview: Open in Browser', kind: 'quickfix',
-      command: { title: 'Open in Browser', command: 'typst-preview.open' }
-    }] : method === 'textDocument/documentHighlight' ? [] : null;
+    const result = method === 'textDocument/codeAction' ? [
+      {
+        title: 'Markdown Typst Preview: Open in Preview Window', kind: 'quickfix',
+        command: { title: 'Open in Preview Window', command: 'typst-preview.openWindow' }
+      },
+      {
+        title: 'Markdown Typst Preview: Open in Browser', kind: 'quickfix',
+        command: { title: 'Open in Browser', command: 'typst-preview.openBrowser' }
+      },
+      {
+        title: 'Markdown Typst Preview: Export PDF', kind: 'quickfix',
+        command: { title: 'Export PDF', command: 'typst-preview.exportPdf', arguments: [doc?.uri || ''] }
+      }
+    ] : method === 'textDocument/documentHighlight' ? [] : null;
     sendMsg(process.stdout, { jsonrpc: '2.0', id: msg.id, result });
   }
   return true;
@@ -639,6 +883,32 @@ function handleMarkdownMessage(msg) {
 const child = cp.spawn(tinymistBin, tinymistArgs, {
   stdio: ['pipe', 'pipe', 'inherit']
 });
+
+function shutdown(code = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  clearTimeout(markdownScrollTimer);
+  try {
+    if (child.stdin && !child.stdin.destroyed && child.stdin.writable) {
+      child.stdin.end();
+    }
+  } catch { /* ignore */ }
+  const timer = setTimeout(() => {
+    try { child.kill('SIGTERM'); } catch { /* ignore */ }
+    setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      process.exit(code);
+    }, 500).unref();
+  }, 1500);
+  timer.unref();
+}
+
+child.stdin.on('error', () => {});
+process.stdout.on('error', () => shutdown(0));
+process.stdin.on('end', () => shutdown(0));
+process.stdin.on('close', () => shutdown(0));
+process.on('SIGTERM', () => shutdown(0));
+process.on('SIGINT', () => shutdown(0));
 
 child.on('exit', (code) => process.exit(code ?? 0));
 child.on('error', (err) => {
@@ -679,6 +949,16 @@ new MessageReader(process.stdin, (msg) => {
     injectPreviewConfig(settings);
   }
 
+  if (msg.method === '$/cancelRequest') {
+    const cancelId = msg.params?.id;
+    if (cancelId !== undefined) {
+      codeActionReqs.delete(cancelId);
+      if (completionRequests.delete(cancelId)) {
+        sendMsg(process.stdout, { jsonrpc: '2.0', id: cancelId, result: null });
+      }
+    }
+  }
+
   observeMathDocument(msg);
   if (msg.method === 'completionItem/resolve' && msg.params?.data?.typstPreviewMathHistory === true) {
     sendMsg(process.stdout, { jsonrpc: '2.0', id: msg.id, result: msg.params });
@@ -686,6 +966,7 @@ new MessageReader(process.stdin, (msg) => {
   }
   if (!markdownMode && msg.method === 'textDocument/completion') {
     const uri = msg.params?.textDocument?.uri, position = msg.params?.position;
+    if (isTypstUri(uri)) focusTypstPreview(uri);
     const doc = mathHistory.get(uri);
     const history = doc && position && mathHistory.context(uri, position, positionOffset(doc.text, position));
     if (history) completionRequests.set(msg.id, { uri, version: doc.version, text: doc.text, document: doc, history, markdown: false });
@@ -693,8 +974,13 @@ new MessageReader(process.stdin, (msg) => {
   if (markdownMode && handleMarkdownMessage(msg)) return;
 
   if (msg.method === 'textDocument/didOpen') {
-    const uri = msg.params?.textDocument?.uri || '';
-    if (!browserScheduled && uri.endsWith('.typ') && previewUrl) {
+    const doc = msg.params?.textDocument;
+    const uri = doc?.uri || '';
+    if (!markdownMode && uri.startsWith('file://') && (doc.languageId === 'typst' || /\.(typ|typst)$/.test(uri))) {
+      openTypstUris.delete(uri);
+      openTypstUris.add(uri);
+    }
+    if (!browserScheduled && /\.(typ|typst)$/.test(uri) && previewUrl) {
       browserScheduled = true;
       setTimeout(() => {
         browserOpened = true;
@@ -703,7 +989,23 @@ new MessageReader(process.stdin, (msg) => {
     }
   }
 
+  if (!markdownMode && msg.method === 'textDocument/didClose') {
+    const uri = msg.params?.textDocument?.uri || '';
+    retireCompletionRequests(uri);
+    openTypstUris.delete(uri);
+    if (uri.startsWith('file://')) {
+      const closedPath = fileURLToPath(uri);
+      if (lastPos?.filepath === closedPath) lastPos = null;
+      if (lastFollow?.filepath === closedPath) lastFollow = null;
+    }
+    if (activeTypstPreviewUri === uri) {
+      activeTypstPreviewUri = null;
+    }
+  }
+
   if (msg.method === 'textDocument/codeAction') {
+    const uri = msg.params?.textDocument?.uri || '';
+    if (!markdownMode && isTypstUri(uri)) focusTypstPreview(uri);
     codeActionReqs.add(msg.id);
   }
 
@@ -714,7 +1016,22 @@ new MessageReader(process.stdin, (msg) => {
       sendMsg(process.stdout, { jsonrpc: '2.0', id: msg.id, result: null });
       return;
     }
+    if (cmd === 'typst-preview.openWindow') {
+      useCompanion = true;
+      if (previewUrl) openBrowser(previewUrl, true);
+      sendMsg(process.stdout, { jsonrpc: '2.0', id: msg.id, result: null });
+      return;
+    }
+    if (cmd === 'typst-preview.openBrowser') {
+      useCompanion = false;
+      if (previewUrl) openBrowser(previewUrl, false);
+      sendMsg(process.stdout, { jsonrpc: '2.0', id: msg.id, result: null });
+      return;
+    }
     if (markdownMode) {
+      if (cmd === 'typst-preview.exportPdf') {
+        exportMarkdownPdf(msg.params?.arguments?.[0]);
+      }
       sendMsg(process.stdout, { jsonrpc: '2.0', id: msg.id, result: null });
       return;
     }
@@ -733,18 +1050,37 @@ new MessageReader(process.stdin, (msg) => {
   if (msg.method === 'textDocument/documentHighlight') {
     const pos = msg.params?.position;
     const uri = msg.params?.textDocument?.uri || '';
+    if (!markdownMode && isTypstUri(uri)) {
+      focusTypstPreview(uri);
+    }
     if (uri.startsWith('file://') && pos && typeof pos.line === 'number') {
       const filepath = fileURLToPath(uri);
       lastPos = { filepath, line: pos.line, character: pos.character || 0 };
-      if (browserOpened && followCursor && Date.now() >= suppressUntil && pos.line !== lastLine) {
-        lastLine = pos.line;
+      if (browserOpened && followCursor && Date.now() >= suppressUntil &&
+          (lastFollow?.filepath !== filepath || lastFollow?.line !== pos.line)) {
+        lastFollow = { filepath, line: pos.line };
         syncScroll(filepath, pos.line, pos.character || 0);
       }
     }
   }
 
   sendMsg(child.stdin, msg);
-  // Open/change must reach Tinymist before its compiler is focused on the virtual file.
+  if (msg.method === 'exit' && msg.id === undefined) {
+    shutdown(0);
+    return;
+  }
+  // Open/change must reach Tinymist before its compiler is focused on the file.
+  if (!markdownMode) {
+    const uri = msg.params?.textDocument?.uri || '';
+    if ((msg.method === 'textDocument/didOpen' || msg.method === 'textDocument/didChange') && openTypstUris.has(uri)) {
+      focusTypstPreview(uri);
+    } else if (msg.method === 'textDocument/didClose' && activeTypstPreviewUri === null && openTypstUris.size > 0) {
+      focusTypstPreview([...openTypstUris].at(-1));
+    }
+  }
+  if (markdownMode && msg.method === 'textDocument/didClose' && activeMarkdownPreviewUri === null && markdownDocuments.size > 0) {
+    focusMarkdownPreview(shadowUri([...markdownDocuments.keys()].at(-1)));
+  }
   if (markdownMode && ['textDocument/didOpen', 'textDocument/didChange'].includes(msg.method)) {
     focusMarkdownPreview(msg.params.textDocument.uri);
     for (const uri of staleChecks.splice(0)) {
@@ -848,7 +1184,7 @@ new MessageReader(child.stdout, (msg) => {
           triggerCharacters: [...new Set([...(completionProvider.triggerCharacters || []), '$'])],
           resolveProvider: false
         },
-        executeCommandProvider: { commands: ['typst-preview.open'] }
+        executeCommandProvider: { commands: ['typst-preview.open', 'typst-preview.openWindow', 'typst-preview.openBrowser', 'typst-preview.exportPdf'] }
       };
       sendMsg(process.stdout, msg);
       return;
@@ -856,7 +1192,7 @@ new MessageReader(child.stdout, (msg) => {
     const caps = msg.result.capabilities;
     caps.executeCommandProvider = caps.executeCommandProvider || { commands: [] };
     const cmds = caps.executeCommandProvider.commands = caps.executeCommandProvider.commands || [];
-    for (const c of ['typst-preview.open', 'typst-preview.toggleFollow', 'typst-preview.syncCursor']) {
+    for (const c of ['typst-preview.open', 'typst-preview.openWindow', 'typst-preview.openBrowser', 'typst-preview.toggleFollow', 'typst-preview.syncCursor']) {
       if (!cmds.includes(c)) cmds.push(c);
     }
   }
@@ -868,9 +1204,14 @@ new MessageReader(child.stdout, (msg) => {
     }
     msg.result.push(
       {
+        title: 'Typst Preview: Open in Preview Window',
+        kind: 'quickfix',
+        command: { title: 'Open in Preview Window', command: 'typst-preview.openWindow' }
+      },
+      {
         title: 'Typst Preview: Open in Browser',
         kind: 'quickfix',
-        command: { title: 'Open in Browser', command: 'typst-preview.open' }
+        command: { title: 'Open in Browser', command: 'typst-preview.openBrowser' }
       },
       {
         title: `Typst Preview: Toggle Cursor Follow (${followCursor ? 'Enabled' : 'Disabled'})`,

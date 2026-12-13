@@ -282,7 +282,7 @@ process.stdin.on('data', chunk => {
   assert.equal(caps.documentHighlightProvider,true);
   assert.equal(caps.completionProvider.resolveProvider,false);
   assert.ok(caps.completionProvider.triggerCharacters.includes('#'));
-  assert.deepEqual(caps.executeCommandProvider.commands,['typst-preview.open']);
+  assert.deepEqual(caps.executeCommandProvider.commands,['typst-preview.open','typst-preview.openWindow','typst-preview.openBrowser','typst-preview.exportPdf']);
   const uri='file:///tmp/notes%20space.md';
   send({method:'textDocument/didOpen',params:{textDocument:{uri,languageId:'markdown',version:1,text:'😀 $x$\r\nnext'}}});
   send({method:'textDocument/didChange',params:{textDocument:{uri,version:2},contentChanges:[{range:{start:{line:0,character:3},end:{line:0,character:6}},text:'$y^2$'}]}});
@@ -310,7 +310,7 @@ process.stdin.on('data', chunk => {
   assert.equal(records.find(m=>m.id==='jump').result.success,false);
   assert.equal(records.find(m=>m.id==='edit').result.applied,false);
   assert.equal(messages.find(m=>m.id===2).result,null);
-  assert.equal(messages.find(m=>m.id===3).result.length,1);
+  assert.equal(messages.find(m=>m.id===3).result.length,3);
   const focus=records.filter(m=>m.params?.command==='tinymist.focusMain');
   assert.deepEqual(focus.map(m=>m.params.arguments[0]),[
     '/tmp/notes space.md.zed-preview.typ', '/tmp/other.md.zed-preview.typ',

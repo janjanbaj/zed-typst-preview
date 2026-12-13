@@ -170,6 +170,8 @@ struct Transport {
     child: SyncSender<Frame>,
     budget: Arc<AtomicUsize>,
     helpers: Vec<Child>,
+    companion: Option<Child>,
+    tinymist: PathBuf,
 }
 
 impl Transport {
@@ -189,6 +191,55 @@ impl Transport {
         for action in actions {
             match action {
                 Action::Write { to, message } => self.write(to, &message)?,
+                Action::System(SystemEffect::ExportPdf {
+                    source_dir,
+                    output_path,
+                    typst_source,
+                }) => {
+                    let tinymist = self.tinymist.clone();
+                    thread::spawn(move || {
+                        if let Err(err) =
+                            export_pdf(&tinymist, &source_dir, &output_path, &typst_source)
+                        {
+                            eprintln!("typst-preview-proxy: PDF export failed: {err}");
+                        }
+                    });
+                }
+                Action::System(
+                    effect @ SystemEffect::OpenBrowser {
+                        companion: want_companion,
+                        ..
+                    },
+                ) => {
+                    if let Some(child) = self.companion.as_mut() {
+                        if !matches!(child.try_wait(), Ok(None)) {
+                            self.companion = None;
+                        }
+                    }
+                    if want_companion {
+                        if self.companion.is_none() {
+                            match spawn_effect(effect) {
+                                Ok(child) => self.companion = Some(child),
+                                Err(err) => {
+                                    eprintln!("typst-preview-proxy: could not launch preview window: {err}")
+                                }
+                            }
+                        }
+                    } else {
+                        if let Some(mut child) = self.companion.take() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                        if self.helpers.len() < 32 {
+                            match spawn_effect(effect) {
+                                Ok(child) => self.helpers.push(child),
+                                Err(err) => {
+                                    eprintln!("typst-preview-proxy: could not launch preview browser: {err}")
+                                }
+                            }
+                        }
+                    }
+                }
                 Action::System(effect) if self.helpers.len() < 32 => match spawn_effect(effect) {
                     Ok(child) => self.helpers.push(child),
                     Err(err) => {
@@ -237,6 +288,8 @@ pub fn run(options: Options) -> Result<i32, ProtocolError> {
         child: child_tx,
         budget: Arc::new(AtomicUsize::new(0)),
         helpers: Vec::new(),
+        companion: None,
+        tinymist: options.tinymist.clone(),
     };
     let mut engine = Engine::new(EngineOptions {
         mode: options.mode,
@@ -334,20 +387,60 @@ pub fn run(options: Options) -> Result<i32, ProtocolError> {
     outcome
 }
 
+fn resolve_companion(override_path: Option<&std::path::Path>) -> Option<PathBuf> {
+    if let Some(p) = override_path.filter(|p| p.is_file()) {
+        return Some(p.to_path_buf());
+    }
+    let sibling = std::env::current_exe()
+        .ok()?
+        .with_file_name("typst-preview-window");
+    sibling.is_file().then_some(sibling)
+}
+
 fn spawn_effect(effect: SystemEffect) -> io::Result<Child> {
     let mut cmd = match effect {
-        SystemEffect::OpenBrowser { url } => {
+        SystemEffect::OpenBrowser {
+            url,
+            companion,
+            companion_path,
+            title,
+        } => {
             #[cfg(target_os = "macos")]
-            let mut cmd = Command::new("/usr/bin/open");
+            let cmd = if companion {
+                if let Some(bin) = resolve_companion(companion_path.as_deref()) {
+                    let mut cmd = Command::new(bin);
+                    cmd.arg("--url")
+                        .arg(url.as_str())
+                        .arg("--parent-pid")
+                        .arg(std::process::id().to_string())
+                        .arg("--title")
+                        .arg(title);
+                    cmd
+                } else {
+                    let mut cmd = Command::new("/usr/bin/open");
+                    cmd.arg(url.as_str());
+                    cmd
+                }
+            } else {
+                let mut cmd = Command::new("/usr/bin/open");
+                cmd.arg(url.as_str());
+                cmd
+            };
             #[cfg(windows)]
             let mut cmd = {
+                let _ = (companion, companion_path, title);
                 let mut cmd = Command::new("rundll32.exe");
                 cmd.arg("url.dll,FileProtocolHandler");
+                cmd.arg(url.as_str());
                 cmd
             };
             #[cfg(not(any(windows, target_os = "macos")))]
-            let mut cmd = Command::new("xdg-open");
-            cmd.arg(url.as_str());
+            let mut cmd = {
+                let _ = (companion, companion_path, title);
+                let mut cmd = Command::new("xdg-open");
+                cmd.arg(url.as_str());
+                cmd
+            };
             cmd
         }
         SystemEffect::JumpSource { path, line, column } => {
@@ -384,11 +477,45 @@ fn spawn_effect(effect: SystemEffect) -> io::Result<Child> {
                 io::Error::new(io::ErrorKind::NotFound, "Zed CLI unavailable")
             }));
         }
+        SystemEffect::ExportPdf { .. } => {
+            return Err(io::Error::other("ExportPdf must run via export_pdf"))
+        }
     };
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
+}
+
+fn export_pdf(
+    tinymist: &std::path::Path,
+    source_dir: &std::path::Path,
+    output_path: &std::path::Path,
+    typst_source: &str,
+) -> io::Result<()> {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_typ = source_dir.join(format!(".zed-export-{}-{seq}.typ", std::process::id()));
+    std::fs::write(&tmp_typ, typst_source)?;
+    let status = Command::new(tinymist)
+        .arg("compile")
+        .arg("--root")
+        .arg(source_dir)
+        .arg(&tmp_typ)
+        .arg(output_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .status();
+    let _ = std::fs::remove_file(&tmp_typ);
+    let status = status?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "tinymist compile exited with {status}"
+        )))
+    }
 }
 
 pub fn execute_effect(effect: SystemEffect) -> Result<(), ProtocolError> {

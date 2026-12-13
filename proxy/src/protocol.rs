@@ -62,11 +62,19 @@ impl From<io::Error> for ProtocolError {
 pub enum SystemEffect {
     OpenBrowser {
         url: Url,
+        companion: bool,
+        companion_path: Option<PathBuf>,
+        title: String,
     },
     JumpSource {
         path: PathBuf,
         line: u32,
         column: u32,
+    },
+    ExportPdf {
+        source_dir: PathBuf,
+        output_path: PathBuf,
+        typst_source: String,
     },
 }
 
