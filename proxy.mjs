@@ -896,6 +896,7 @@ function handleMarkdownMessage(msg) {
     if (text === undefined) return true;
     const before = text;
     text = mathHistory.get(doc.uri)?.text ?? changedText(text, msg.params.contentChanges);
+    markdownDocuments.delete(doc.uri);
     markdownDocuments.set(doc.uri, text);
     markdownVersions.set(doc.uri, doc.version);
     const fraction = editFraction(before, text);
@@ -935,6 +936,7 @@ function handleMarkdownMessage(msg) {
     return false;
   }
   if (method === 'textDocument/didClose') {
+    retireCompletionRequests(doc?.uri);
     const prev = pendingMarkdownUpdates.get(doc?.uri);
     if (prev) { clearTimeout(prev.timer); pendingMarkdownUpdates.delete(doc.uri); }
     if (!markdownDocuments.delete(doc?.uri)) return true;
