@@ -198,11 +198,35 @@ impl Transport {
                     typst_source,
                 }) => {
                     let tinymist = self.tinymist.clone();
+                    let client = self.client.clone();
+                    let budget = Arc::clone(&self.budget);
                     thread::spawn(move || {
-                        if let Err(err) =
-                            export_pdf(&tinymist, &source_dir, &output_path, &typst_source)
-                        {
-                            eprintln!("typst-preview-proxy: PDF export failed: {err}");
+                        let name = output_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| output_path.display().to_string());
+                        let (msg_type, text) = match export_pdf(
+                            &tinymist,
+                            &source_dir,
+                            &output_path,
+                            &typst_source,
+                        ) {
+                            Ok(()) => (3, format!("Exported {name}")),
+                            Err(err) => {
+                                eprintln!("typst-preview-proxy: PDF export failed: {err}");
+                                (1, format!("PDF export failed for {name}: {err}"))
+                            }
+                        };
+                        let note = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "window/showMessage",
+                            "params": { "type": msg_type, "message": text }
+                        });
+                        if let Ok(frame) = encode_frame(&note) {
+                            if let Some(credit) = Credit::reserve(&budget, frame.len(), OUTPUT_BYTES)
+                            {
+                                let _ = client.try_send((frame, credit));
+                            }
                         }
                     });
                 }
@@ -517,23 +541,34 @@ fn export_pdf(
 ) -> io::Result<()> {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_typ = source_dir.join(format!(".zed-export-{}-{seq}.typ", std::process::id()));
+    let pid = std::process::id();
+    let tmp_typ = source_dir.join(format!(".zed-export-{pid}-{seq}.typ"));
+    let tmp_pdf = source_dir.join(format!(".zed-export-{pid}-{seq}.pdf"));
     std::fs::write(&tmp_typ, typst_source)?;
     let status = Command::new(tinymist)
         .arg("compile")
         .arg("--root")
         .arg(source_dir)
         .arg(&tmp_typ)
-        .arg(output_path)
+        .arg(&tmp_pdf)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .status();
     let _ = std::fs::remove_file(&tmp_typ);
-    let status = status?;
+    let status = match status {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_pdf);
+            return Err(err);
+        }
+    };
     if status.success() {
-        Ok(())
+        std::fs::rename(&tmp_pdf, output_path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp_pdf);
+        })
     } else {
+        let _ = std::fs::remove_file(&tmp_pdf);
         Err(io::Error::other(format!(
             "tinymist compile exited with {status}"
         )))

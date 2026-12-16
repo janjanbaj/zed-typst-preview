@@ -161,19 +161,46 @@ function exportMarkdownPdf(uri) {
   const mdPath = fileURLToPath(targetUri);
   const dir = path.dirname(mdPath);
   const stem = path.basename(mdPath, path.extname(mdPath));
-  const pdfPath = path.join(dir, `${stem}.pdf`);
-  const tmpTyp = path.join(dir, `.zed-export-${process.pid}-${++exportSeq}.typ`);
+  const pdfName = `${stem}.pdf`;
+  const pdfPath = path.join(dir, pdfName);
+  const seq = ++exportSeq;
+  const tmpTyp = path.join(dir, `.zed-export-${process.pid}-${seq}.typ`);
+  const tmpPdf = path.join(dir, `.zed-export-${process.pid}-${seq}.pdf`);
+  const notify = (type, message) => sendMsg(process.stdout, {
+    jsonrpc: '2.0', method: 'window/showMessage', params: { type, message }
+  });
+  const rm = (p) => { try { fs.unlinkSync(p); } catch { /* ignore */ } };
   try {
     fs.writeFileSync(tmpTyp, markdownTypstPdf(text), 'utf8');
-    const proc = cp.spawn(tinymistBin, ['compile', '--root', dir, tmpTyp, pdfPath], {
+    const proc = cp.spawn(tinymistBin, ['compile', '--root', dir, tmpTyp, tmpPdf], {
       stdio: ['ignore', 'ignore', 'inherit']
     });
-    const cleanup = () => { try { fs.unlinkSync(tmpTyp); } catch { /* ignore */ } };
-    proc.on('exit', cleanup);
-    proc.on('error', (err) => { cleanup(); console.error('[proxy] PDF export error:', err); });
+    proc.on('exit', (code) => {
+      rm(tmpTyp);
+      if (code === 0) {
+        try {
+          fs.renameSync(tmpPdf, pdfPath);
+          notify(3, `Exported ${pdfName}`);
+        } catch (err) {
+          rm(tmpPdf);
+          notify(1, `PDF export failed for ${pdfName}: ${err.message}`);
+        }
+      } else {
+        rm(tmpPdf);
+        notify(1, `PDF export failed for ${pdfName} (exit ${code ?? 'signal'})`);
+      }
+    });
+    proc.on('error', (err) => {
+      rm(tmpTyp);
+      rm(tmpPdf);
+      console.error('[proxy] PDF export error:', err);
+      notify(1, `PDF export failed for ${pdfName}: ${err.message}`);
+    });
   } catch (err) {
-    try { fs.unlinkSync(tmpTyp); } catch { /* ignore */ }
+    rm(tmpTyp);
+    rm(tmpPdf);
     console.error('[proxy] PDF export error:', err);
+    notify(1, `PDF export failed for ${pdfName}: ${err.message}`);
   }
 }
 
