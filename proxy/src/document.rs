@@ -414,6 +414,21 @@ pub fn has_latex_math(text: &str, regions: &[Region]) -> bool {
         })
 }
 
+fn is_typst_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+}
+
+fn push_binding<'a>(names: &mut Vec<&'a str>, ident: &'a str) {
+    if is_typst_ident(ident) && !ident.starts_with("_zed_") && !names.contains(&ident) {
+        names.push(ident);
+    }
+}
+
 fn header_let_bindings(preamble: &str) -> Vec<&str> {
     let mut names = Vec::new();
     let mut depth: usize = 0;
@@ -430,14 +445,25 @@ fn header_let_bindings(preamble: &str) -> Vec<&str> {
                         .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
                         .count();
                     if len > 0 {
-                        let ident = &rest[..len];
-                        let first = ident.as_bytes()[0];
-                        if (first.is_ascii_alphabetic() || first == b'_')
-                            && !ident.starts_with("_zed_")
-                            && !names.contains(&ident)
-                        {
-                            names.push(ident);
+                        push_binding(&mut names, &rest[..len]);
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("#import") {
+                if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                    let code = rest.split("//").next().unwrap_or("");
+                    if let Some((_, items)) = code.rsplit_once(':') {
+                        for item in items.split(',') {
+                            let item = item.trim();
+                            if item.is_empty() || item == "*" {
+                                continue;
+                            }
+                            let ident = item
+                                .rsplit_once(" as ")
+                                .map_or(item, |(_, alias)| alias.trim());
+                            push_binding(&mut names, ident);
                         }
+                    } else if let Some((_, alias)) = code.rsplit_once(" as ") {
+                        push_binding(&mut names, alias.trim());
                     }
                 }
             }

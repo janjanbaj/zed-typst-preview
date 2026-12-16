@@ -67,12 +67,33 @@ function hasLatexMath(text) {
 
 function headerLetBindings(preamble) {
   const names = [];
+  const push = (ident) => {
+    if (/^[A-Za-z_][A-Za-z0-9_-]*$/.test(ident) && !ident.startsWith('_zed_') && !names.includes(ident)) {
+      names.push(ident);
+    }
+  };
   let depth = 0, blockComment = 0;
   for (const line of preamble.split('\n')) {
     const trimmed = line.trimStart();
     if (depth === 0 && blockComment === 0) {
-      const m = /^#let\s+([A-Za-z_][A-Za-z0-9_-]*)\b/.exec(trimmed);
-      if (m && !m[1].startsWith('_zed_') && !names.includes(m[1])) names.push(m[1]);
+      const letMatch = /^#let\s+([A-Za-z_][A-Za-z0-9_-]*)\b/.exec(trimmed);
+      if (letMatch) {
+        push(letMatch[1]);
+      } else if (/^#import\s+/.test(trimmed)) {
+        const code = trimmed.replace(/^#import\s+/, '').split('//')[0];
+        const colon = code.lastIndexOf(':');
+        if (colon !== -1) {
+          for (const raw of code.slice(colon + 1).split(',')) {
+            const item = raw.trim();
+            if (!item || item === '*') continue;
+            const asParts = item.split(/\s+as\s+/);
+            push(asParts[asParts.length - 1].trim());
+          }
+        } else {
+          const asMatch = /\s+as\s+([A-Za-z_][A-Za-z0-9_-]*)\s*$/.exec(code);
+          if (asMatch) push(asMatch[1]);
+        }
+      }
     }
     let inStr = false;
     for (let i = 0; i < line.length;) {
