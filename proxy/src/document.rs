@@ -414,6 +414,96 @@ pub fn has_latex_math(text: &str, regions: &[Region]) -> bool {
         })
 }
 
+fn header_let_bindings(preamble: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut depth: usize = 0;
+    let mut in_block_comment = 0usize;
+    for line in preamble.lines() {
+        let bytes = line.as_bytes();
+        let trimmed = line.trim_start();
+        if depth == 0 && in_block_comment == 0 {
+            if let Some(rest) = trimmed.strip_prefix("#let") {
+                if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                    let rest = rest.trim_start();
+                    let len = rest
+                        .bytes()
+                        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                        .count();
+                    if len > 0 {
+                        let ident = &rest[..len];
+                        let first = ident.as_bytes()[0];
+                        if (first.is_ascii_alphabetic() || first == b'_')
+                            && !ident.starts_with("_zed_")
+                            && !names.contains(&ident)
+                        {
+                            names.push(ident);
+                        }
+                    }
+                }
+            }
+        }
+        let mut i = 0;
+        let mut in_str = false;
+        while i < bytes.len() {
+            if in_block_comment > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    in_block_comment += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_str {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else {
+                    if bytes[i] == b'"' {
+                        in_str = false;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment += 1;
+                i += 2;
+                continue;
+            }
+            match bytes[i] {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    names
+}
+
+fn math_scope_decl(preamble: &str) -> (String, &'static str) {
+    let bindings = header_let_bindings(preamble);
+    if bindings.is_empty() {
+        (String::new(), r#"eval(source, mode: "math")"#)
+    } else {
+        let pairs: Vec<String> = bindings
+            .into_iter()
+            .map(|name| format!("\"{name}\": {name}"))
+            .collect();
+        (
+            format!("#let _zed_math_scope = ({})\n", pairs.join(", ")),
+            r#"eval(source, mode: "math", scope: _zed_math_scope)"#,
+        )
+    }
+}
+
 pub fn render_markdown(
     text: &str,
     version: i64,
@@ -440,15 +530,18 @@ pub fn render_markdown(
     }
     markdown.push_str(&text[pos..]);
     let latex = has_latex_math(text, regions);
+    let (scope_decl, eval_expr) = math_scope_decl(preamble);
     let mitex_import = if latex {
         "\n#import \"@preview/mitex:0.2.5\": mi, mitex"
     } else {
         ""
     };
     let math_fn = if latex {
-        "(source, block: false) => if block { mitex(source) } else { mi(source) }"
+        format!(
+            r#"(source, block: false) => if source.contains(regex("\\\\[^\\s]|[_^]\\{{")) {{ if block {{ mitex(source) }} else {{ mi(source) }} }} else {{ math.equation(block: block, {eval_expr}) }}"#
+        )
     } else {
-        "(source, block: false) => math.equation(block: block, eval(source, mode: \"math\"))"
+        format!("(source, block: false) => math.equation(block: block, {eval_expr})")
     };
     let include = check_file
         .map(|name| format!("#let _zed_math_check = include {}", typst_string(name)))
@@ -458,7 +551,7 @@ pub fn render_markdown(
 #set page(paper: "us-letter", margin: 0.75in, numbering: "1")
 {include}
 {preamble}
-#cmarker.render(
+{scope_decl}#cmarker.render(
   {},
   raw-typst: false,
   math: {math_fn},
@@ -494,21 +587,24 @@ pub fn render_markdown_pdf(text: &str, regions: &[Region]) -> String {
     }
     markdown.push_str(&text[pos..]);
     let latex = has_latex_math(text, regions);
+    let (scope_decl, eval_expr) = math_scope_decl(preamble);
     let mitex_import = if latex {
         "\n#import \"@preview/mitex:0.2.5\": mi, mitex"
     } else {
         ""
     };
     let math_fn = if latex {
-        "(source, block: false) => if block { mitex(source) } else { mi(source) }"
+        format!(
+            r#"(source, block: false) => if source.contains(regex("\\\\[^\\s]|[_^]\\{{")) {{ if block {{ mitex(source) }} else {{ mi(source) }} }} else {{ math.equation(block: block, {eval_expr}) }}"#
+        )
     } else {
-        "(source, block: false) => math.equation(block: block, eval(source, mode: \"math\"))"
+        format!("(source, block: false) => math.equation(block: block, {eval_expr})")
     };
     format!(
         r#"#import "@preview/cmarker:0.1.8"{mitex_import}
 #set page(paper: "us-letter", margin: 0.75in, numbering: "1")
 {preamble}
-#cmarker.render(
+{scope_decl}#cmarker.render(
   {},
   raw-typst: false,
   math: {math_fn},

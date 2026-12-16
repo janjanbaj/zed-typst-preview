@@ -576,7 +576,7 @@ impl Engine {
             let math = doc
                 .regions
                 .iter()
-                .filter(|r| matches!(r.kind, Kind::Math(_)));
+                .filter(|r| matches!(r.kind, Kind::Math(_)) || (r.kind == Kind::Header && r.closed));
             out.push(open_doc(
                 &check,
                 1,
@@ -643,7 +643,15 @@ impl Engine {
         let region = if self.markdown {
             let shadow = document::shadow_uri(&uri, ".zed-completion.typ")?;
             let r = region?;
-            let text = document::projection(&doc.text, [&r], true);
+            let header_region = doc
+                .regions
+                .iter()
+                .find(|h| h.kind == Kind::Header && h.closed && r.kind != Kind::Header);
+            let text = document::projection(
+                &doc.text,
+                header_region.into_iter().chain(std::iter::once(&r)),
+                true,
+            );
             match doc.projection.as_mut() {
                 Some((version, previous)) if *previous != text => {
                     *version += 1;

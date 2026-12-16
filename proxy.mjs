@@ -65,17 +65,61 @@ function hasLatexMath(text) {
   return false;
 }
 
+function headerLetBindings(preamble) {
+  const names = [];
+  let depth = 0, blockComment = 0;
+  for (const line of preamble.split('\n')) {
+    const trimmed = line.trimStart();
+    if (depth === 0 && blockComment === 0) {
+      const m = /^#let\s+([A-Za-z_][A-Za-z0-9_-]*)\b/.exec(trimmed);
+      if (m && !m[1].startsWith('_zed_') && !names.includes(m[1])) names.push(m[1]);
+    }
+    let inStr = false;
+    for (let i = 0; i < line.length;) {
+      if (blockComment > 0) {
+        if (line.startsWith('/*', i)) { blockComment++; i += 2; }
+        else if (line.startsWith('*/', i)) { blockComment--; i += 2; }
+        else i++;
+        continue;
+      }
+      if (inStr) {
+        if (line[i] === '\\') i += 2;
+        else { if (line[i] === '"') inStr = false; i++; }
+        continue;
+      }
+      if (line.startsWith('//', i)) break;
+      if (line.startsWith('/*', i)) { blockComment++; i += 2; continue; }
+      if (line[i] === '"') inStr = true;
+      else if (line[i] === '{') depth++;
+      else if (line[i] === '}' && depth > 0) depth--;
+      i++;
+    }
+  }
+  return names;
+}
+
+function mathScopeDecl(preamble) {
+  const bindings = headerLetBindings(preamble);
+  if (!bindings.length) return { scopeDecl: '', evalExpr: 'eval(source, mode: "math")' };
+  const pairs = bindings.map(name => `"${name}": ${name}`).join(', ');
+  return {
+    scopeDecl: `#let _zed_math_scope = (${pairs})\n`,
+    evalExpr: 'eval(source, mode: "math", scope: _zed_math_scope)'
+  };
+}
+
 function markdownTypst(text, version = 0, checkFile = null, latex = hasLatexMath(text)) {
   const { preamble, markdown } = markdownHeader(normalizeMarkdownMathPadding(text));
+  const { scopeDecl, evalExpr } = mathScopeDecl(preamble);
   const mitexImport = latex ? '\n#import "@preview/mitex:0.2.5": mi, mitex' : '';
   const mathFn = latex
-    ? '(source, block: false) => if block { mitex(source) } else { mi(source) }'
-    : '(source, block: false) => math.equation(block: block, eval(source, mode: "math"))';
+    ? `(source, block: false) => if source.contains(regex("\\\\\\\\[^\\\\s]|[_^]\\\\{")) { if block { mitex(source) } else { mi(source) } } else { math.equation(block: block, ${evalExpr}) }`
+    : `(source, block: false) => math.equation(block: block, ${evalExpr})`;
   return `#import "@preview/cmarker:0.1.8"${mitexImport}
 #set page(paper: "us-letter", margin: 0.75in, numbering: "1")
 ${checkFile ? '#let _zed_math_check = include ' + typstString(checkFile) : ''}
 ${preamble}
-#cmarker.render(
+${scopeDecl}#cmarker.render(
   ${typstString(markdown)},
   raw-typst: false,
   math: ${mathFn},
@@ -91,14 +135,15 @@ ${preamble}
 function markdownTypstPdf(text) {
   const latex = hasLatexMath(text);
   const { preamble, markdown } = markdownHeader(normalizeMarkdownMathPadding(text));
+  const { scopeDecl, evalExpr } = mathScopeDecl(preamble);
   const mitexImport = latex ? '\n#import "@preview/mitex:0.2.5": mi, mitex' : '';
   const mathFn = latex
-    ? '(source, block: false) => if block { mitex(source) } else { mi(source) }'
-    : '(source, block: false) => math.equation(block: block, eval(source, mode: "math"))';
+    ? `(source, block: false) => if source.contains(regex("\\\\\\\\[^\\\\s]|[_^]\\\\{")) { if block { mitex(source) } else { mi(source) } } else { math.equation(block: block, ${evalExpr}) }`
+    : `(source, block: false) => math.equation(block: block, ${evalExpr})`;
   return `#import "@preview/cmarker:0.1.8"${mitexImport}
 #set page(paper: "us-letter", margin: 0.75in, numbering: "1")
 ${preamble}
-#cmarker.render(
+${scopeDecl}#cmarker.render(
   ${typstString(markdown)},
   raw-typst: false,
   math: ${mathFn},
@@ -260,6 +305,14 @@ function observeMathDocument(msg) {
 function completionProjection(text, region) {
   // Mask by UTF-16 code unit, preserving emoji widths, CRLF, and every source position.
   const masked = text.replace(/[^\r\n]/g, ' ').split('');
+  if (region.kind === 'math') {
+    for (const r of typstCompletionRegions(text)) {
+      if (r.kind === 'header' && r.closed) {
+        for (let i = r.start; i < r.end; i++) masked[i] = text[i];
+        break;
+      }
+    }
+  }
   for (let i = region.start; i < region.end; i++) masked[i] = text[i];
   if (region.kind === 'math') {
     masked[region.start - region.delimiter] = '$';
@@ -269,9 +322,15 @@ function completionProjection(text, region) {
 }
 
 function markdownMathCheck(text) {
-  const regions = [...typstCompletionRegions(text)].filter(r => r.kind === 'math');
+  const all = [...typstCompletionRegions(text)];
+  const regions = all.filter(r => r.kind === 'math');
   const masked = text.replace(/[^\r\n]/g, ' ').split('');
-  for (const region of regions) {
+  for (const region of all) {
+    if (region.kind === 'header' && region.closed) {
+      for (let i = region.start; i < region.end; i++) masked[i] = text[i];
+      continue;
+    }
+    if (region.kind !== 'math') continue;
     for (let i = region.start; i < region.end; i++) masked[i] = text[i];
     masked[region.start - region.delimiter] = '$';
     if (region.closed) masked[region.end + region.delimiter - 1] = '$';
