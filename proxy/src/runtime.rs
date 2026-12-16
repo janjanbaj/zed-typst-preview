@@ -85,6 +85,7 @@ use crate::{
 };
 
 const POLL: Duration = Duration::from_millis(50);
+const IDLE_POLL: Duration = Duration::from_secs(2);
 const GRACE: Duration = Duration::from_secs(2);
 const INPUT_BYTES: usize = 64 * 1024 * 1024;
 const OUTPUT_BYTES: usize = 128 * 1024 * 1024;
@@ -312,13 +313,23 @@ pub fn run(options: Options) -> Result<i32, ProtocolError> {
             transport
                 .helpers
                 .retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+            if let Some(comp) = transport.companion.as_mut() {
+                if !matches!(comp.try_wait(), Ok(None)) {
+                    transport.companion = None;
+                }
+            }
             let now = clock.elapsed();
             if let Some(code) = transport.apply(engine.on_tick(now)?)? {
                 return Ok(code);
             }
+            let base_poll = if exited.is_some() || !transport.helpers.is_empty() {
+                POLL
+            } else {
+                IDLE_POLL
+            };
             let wait = engine
                 .next_deadline()
-                .map_or(POLL, |due| due.saturating_sub(now).min(POLL));
+                .map_or(base_poll, |due| due.saturating_sub(now).min(base_poll));
             match rx.recv_timeout(wait) {
                 Ok(Event::Message(endpoint, msg, _credit)) => {
                     let now = clock.elapsed();
