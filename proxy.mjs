@@ -1193,6 +1193,10 @@ new MessageReader(child.stdout, (msg) => {
     configReqs.add(msg.id);
   }
 
+  if (msg.method === 'tinymist/documentOutline' || msg.method === 'tinymist/compileStatus') {
+    return;
+  }
+
   if (msg.method === 'tinymist/preview/scrollSource') {
     if (markdownMode) return;
     const params = msg.params || {};

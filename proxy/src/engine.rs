@@ -1144,6 +1144,9 @@ impl Engine {
             }
             return Ok(out);
         }
+        if method == "tinymist/documentOutline" || method == "tinymist/compileStatus" {
+            return Ok(out);
+        }
         if self.markdown {
             let response = match method.as_str() {
                 "textDocument/publishDiagnostics" => {
