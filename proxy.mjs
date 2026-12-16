@@ -566,7 +566,10 @@ function openBrowser(url, forceCompanion = null) {
   }
   const companionBin = findCompanionBin();
   if (companionBin) {
-    if (companionProc && companionProc.exitCode === null && !companionProc.killed) return;
+    if (companionProc && companionProc.exitCode === null && !companionProc.killed) {
+      try { companionProc.kill('SIGUSR1'); } catch { /* ignore */ }
+      return;
+    }
     try {
       const title = markdownMode ? 'Markdown Typst Preview' : 'Typst Preview';
       companionProc = cp.spawn(

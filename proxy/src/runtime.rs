@@ -218,7 +218,18 @@ impl Transport {
                         }
                     }
                     if want_companion {
-                        if self.companion.is_none() {
+                        if let Some(child) = self.companion.as_ref() {
+                            #[cfg(target_os = "macos")]
+                            {
+                                let _ = Command::new("/bin/kill")
+                                    .arg("-USR1")
+                                    .arg(child.id().to_string())
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status();
+                            }
+                        } else {
                             match spawn_effect(effect) {
                                 Ok(child) => self.companion = Some(child),
                                 Err(err) => {

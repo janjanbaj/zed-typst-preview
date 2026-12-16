@@ -54,6 +54,7 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var window: NSWindow?
     private var webView: PreviewWebView?
     private var parentSource: DispatchSourceProcess?
+    private var raiseSource: DispatchSourceSignal?
     private var pinned = false
 
     init(url: URL, title: String, parentPid: pid_t?, tileRight: Bool) {
@@ -66,6 +67,7 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         watchParent()
+        watchRaiseSignal()
 
         let screenFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 100, y: 100, width: 1200, height: 800)
@@ -98,6 +100,7 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
         win.delegate = self
         win.isReleasedWhenClosed = false
+        win.setFrameAutosaveName("TypstPreviewWindow")
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
@@ -128,6 +131,23 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             guard let self else { return }
             self.webView?.load(URLRequest(url: self.targetURL))
         }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        webView.load(URLRequest(url: targetURL))
+    }
+
+    private func watchRaiseSignal() {
+        signal(SIGUSR1, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        source.setEventHandler { [weak self] in
+            guard let win = self?.window else { return }
+            win.deminiaturize(nil)
+            win.orderFrontRegardless()
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        source.resume()
+        self.raiseSource = source
     }
 
     private func togglePin() {
